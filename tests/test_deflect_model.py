@@ -1,0 +1,303 @@
+"""``DeflectModel`` lifecycle: freezing, multi-adapter, disable ctx, unload.
+
+Inspired by PEFT's ``tests/test_custom_models.py`` (multi-adapter scenarios,
+``add_adapter``/``set_adapter``/``delete_adapter`` semantics) and
+``tests/test_initialization.py`` (base-model freezing on construction).
+"""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from deflect import DeflectModel, TransportConfig
+
+
+def _x(embed_dim: int = 16, n: int = 5, b: int = 1) -> torch.Tensor:
+    torch.manual_seed(0)
+    return torch.randn(b, n, embed_dim)
+
+
+# ---------------------------------------------------------------------- freezing
+
+
+def test_base_model_frozen_on_construction(vit) -> None:
+    """Every parameter in the un-replaced blocks must be frozen after wrapping."""
+    assert any(p.requires_grad for p in vit.parameters())
+    DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    # Blocks not replaced by the adapter remain in the base model and must be frozen.
+    for blk in list(vit.blocks)[1:]:
+        for p in blk.parameters():
+            assert not p.requires_grad
+
+
+def test_only_hr_qkv_params_trainable(vit) -> None:
+    """lr_qkv and proj are frozen copies; only hr_qkv is trainable."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0, 1]))
+    trainable = [n for n, p in model.named_parameters() if p.requires_grad]
+    assert trainable, "expected at least one trainable param"
+    for name in trainable:
+        assert "hr_qkv" in name, f"unexpected trainable param: {name}"
+
+
+def test_unfreeze_norm2_makes_it_trainable(vit) -> None:
+    cfg = TransportConfig(target_blocks=[0], unfreeze=["norm2"])
+    DeflectModel(vit, cfg)
+    blk = vit.blocks[0]
+    assert all(p.requires_grad for p in blk.norm2.parameters())
+
+
+def test_unfreeze_default_keeps_norm2_frozen(vit) -> None:
+    cfg = TransportConfig(target_blocks=[0])  # unfreeze=[]
+    DeflectModel(vit, cfg)
+    blk = vit.blocks[0]
+    for p in blk.norm2.parameters():
+        assert not p.requires_grad
+
+
+def test_inference_mode_freezes_adapter_params(vit) -> None:
+    cfg = TransportConfig(target_blocks=[0], inference_mode=True)
+    model = DeflectModel(vit, cfg)
+    tuner = model._tuners["default"]
+    for p in tuner.parameters():
+        assert not p.requires_grad
+
+
+def test_modules_to_save_becomes_trainable(vit) -> None:
+    """``_mark_modules_to_save`` unfreezes named base-model submodules."""
+    # blocks.2 is not replaced, so it starts frozen after wrapping.
+    cfg = TransportConfig(target_blocks=[0], modules_to_save=["blocks.2"])
+    model = DeflectModel(vit, cfg)
+    blk2_params = list(vit.blocks[2].parameters())
+    assert blk2_params, "blocks.2 has no parameters"
+    assert all(p.requires_grad for p in blk2_params)
+
+
+# ---------------------------------------------------------------------- properties
+
+
+def test_active_adapter_property_returns_str(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    assert isinstance(model.active_adapter, str)
+    assert model.active_adapter == "default"
+
+
+def test_active_adapters_property_returns_list(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    assert model.active_adapters == ["default"]
+
+
+# ---------------------------------------------------------------------- add / set / delete
+
+
+def test_add_adapter_overwrites_on_duplicate(vit) -> None:
+    """``add_adapter`` re-injects when the name already exists (matches PEFT)."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    first_tuner = model._tuners["default"]
+    model.add_adapter("default", TransportConfig(target_blocks=[1]))
+    assert model._tuners["default"] is not first_tuner
+    assert model.peft_config["default"].target_blocks == [1]
+
+
+def test_add_adapter_switches_active_to_new(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    assert model.active_adapter == "second"
+    assert set(model.peft_config) == {"default", "second"}
+
+
+def test_set_adapter_with_str(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    model.set_adapter("default")
+    assert model.active_adapter == "default"
+    assert model.active_adapters == ["default"]
+
+
+def test_set_adapter_with_list(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    model.set_adapter(["default", "second"])
+    assert model.active_adapters == ["default", "second"]
+
+
+def test_set_adapter_unknown_raises(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    with pytest.raises(ValueError, match="not found"):
+        model.set_adapter("nope")
+
+
+def test_delete_adapter_removes_from_peft_config(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    model.delete_adapter("default")
+    assert "default" not in model.peft_config
+    assert "default" not in model._tuners
+
+
+def test_delete_adapter_restores_block(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    model.delete_adapter("default")
+    assert "Adapter" not in type(vit.blocks[0]).__name__
+    assert type(vit.blocks[1]).__name__ == "AdapterBlock"
+
+
+def test_delete_active_adapter_switches_to_remaining(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    model.delete_adapter("second")  # second was active
+    assert model.active_adapter == "default"
+
+
+# ---------------------------------------------------------------------- disable_adapter context manager
+
+
+def test_disable_adapter_context_toggles_enabled(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    tuner = model._tuners["default"]
+    assert tuner.enabled is True
+    with model.disable_adapter():
+        assert tuner.enabled is False
+    assert tuner.enabled is True
+
+
+def test_disable_adapter_restores_on_exception(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    tuner = model._tuners["default"]
+    with pytest.raises(RuntimeError), model.disable_adapter():
+        raise RuntimeError("boom")
+    assert tuner.enabled is True
+
+
+# ---------------------------------------------------------------------- lifecycle: merge / unload
+
+
+def test_merge_adapter_is_noop_no_error(vit) -> None:
+    """Activation-space merge is a no-op; must not raise."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.merge_adapter()  # should not raise
+
+
+def test_merge_and_unload_returns_base_model(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    base = model.merge_and_unload()
+    assert base is vit
+
+
+def test_unload_returns_base_model(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0, 2]))
+    base = model.unload()
+    assert base is vit
+
+
+def test_unload_restores_all_blocks(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0, 2]))
+    model.unload()
+    for blk in vit.blocks:
+        assert "Adapter" not in type(blk).__name__
+
+
+def test_get_base_model(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    assert model.get_base_model() is vit
+
+
+# ---------------------------------------------------------------------- forward
+
+
+def test_forward_is_transparent_passthrough(vit) -> None:
+    """``DeflectModel.forward`` must delegate transparently to the base model."""
+    # Wrap with no replaced blocks so the forward shape is unchanged.
+    cfg = TransportConfig(target_blocks=[])
+    model = DeflectModel(vit, cfg)
+    x = _x()
+    expected = vit(x)
+    out = model(x)
+    torch.testing.assert_close(out, expected)
+
+
+# ---------------------------------------------------------------------- print_trainable_parameters
+
+
+def test_print_trainable_parameters_format(vit, capsys) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0], hidden_dim=4))
+    model.print_trainable_parameters()
+    out = capsys.readouterr().out
+    pattern = r"^trainable params: [\d,]+ \|\| all params: [\d,]+ \|\| trainable%: \d+\.\d{4}\s*$"
+    assert re.match(pattern, out), f"unexpected format: {out!r}"
+
+
+# ---------------------------------------------------------------------- deflect_parameters
+
+
+def test_deflect_parameters_subset_of_all_params(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    adapter_params = list(model.deflect_parameters())
+    all_params = list(model.parameters())
+    assert 0 < len(adapter_params) < len(all_params)
+
+
+def test_deflect_parameters_named_adapter(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    params_default = list(model.deflect_parameters("default"))
+    params_second = list(model.deflect_parameters("second"))
+    assert params_default
+    assert params_second
+    # The two adapters wrap different blocks → different parameter objects.
+    assert params_default is not params_second
+
+
+# ---------------------------------------------------------------------- aux module discovery (PEFT-parity fix #3)
+
+
+def test_aux_modules_discovered_via_model_parameters(vit_with_cls) -> None:
+    """T_map and hr_cls_token live off-tree but must appear in ``DeflectModel.parameters()``.
+
+    Regression test for the in-tree-injection violation: prior to the fix, aux
+    modules held only in ``BaseTuner._injected`` would not be discovered by
+    ``model.parameters()``, ``.to(device)``, or DDP.
+    """
+    cfg = TransportConfig(target_blocks=[0], t_map="low_rank", t_map_dim=8, hr_cls_token=True)
+    model = DeflectModel(vit_with_cls, cfg)
+
+    discovered_ids = {id(p) for p in model.parameters()}
+    aux = model._tuners["default"]._aux_holder
+    aux_ids = {id(p) for p in aux.parameters()}
+
+    assert aux_ids, "aux holder should contain T_map / hr_cls parameters"
+    assert aux_ids.issubset(discovered_ids), "aux params must be reachable from DeflectModel.parameters()"
+
+
+def test_to_device_propagates_to_aux_modules(vit_with_cls) -> None:
+    """``.to(dtype)`` must reach off-tree aux modules (T_map, hr_cls)."""
+    cfg = TransportConfig(target_blocks=[0], t_map="low_rank", t_map_dim=8)
+    model = DeflectModel(vit_with_cls, cfg)
+    model.to(torch.float64)
+    aux = model._tuners["default"]._aux_holder
+    for p in aux.parameters():
+        assert p.dtype == torch.float64
+
+
+# ---------------------------------------------------------------------- cast_mixed_precision (PEFT-parity fix #5)
+
+
+def test_cast_mixed_precision_upcasts_trainable_to_fp32(vit) -> None:
+    """``cast_mixed_precision_params`` actively casts trainable params to fp32."""
+    from deflect import cast_mixed_precision_params
+
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    # Demote trainable to bf16 to verify the upcast actually fires.
+    for p in model.parameters():
+        if p.requires_grad:
+            p.data = p.data.to(torch.bfloat16)
+    cast_mixed_precision_params(model, dtype=torch.bfloat16)
+    for p in model.parameters():
+        if p.requires_grad:
+            assert p.dtype == torch.float32
+        else:
+            assert p.dtype == torch.bfloat16

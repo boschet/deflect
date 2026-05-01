@@ -1,0 +1,339 @@
+"""``TransportModel`` BaseTuner: inject, remove, share, target_blocks strategies.
+
+Inspired by PEFT's ``tests/test_custom_models.py`` (target_modules resolution)
+and ``tests/test_low_level_api.py`` (BaseTuner ``_inject``/``remove`` lifecycle).
+"""
+
+from __future__ import annotations
+
+import pytest
+
+torch = pytest.importorskip("torch")
+nn = torch.nn
+
+from deflect import DeflectModel, TransportConfig
+from deflect.tuners.transport.model import TransportModel, _layer_strategy
+from conftest import FakeViT, FakeViTWithCls
+
+
+# ---------------------------------------------------------------------- _layer_strategy
+
+
+def test_strategy_all() -> None:
+    assert _layer_strategy("all", 12) == list(range(12))
+
+
+def test_strategy_early_standard() -> None:
+    assert _layer_strategy("early", 12) == [0, 1, 2]
+
+
+def test_strategy_early_clamps_when_n_lt_3() -> None:
+    assert _layer_strategy("early", 2) == [0, 1]
+
+
+def test_strategy_early_single_block() -> None:
+    assert _layer_strategy("early", 1) == [0]
+
+
+def test_strategy_late_standard() -> None:
+    assert _layer_strategy("late", 12) == [9, 10, 11]
+
+
+def test_strategy_late_clamps_when_n_lt_3() -> None:
+    assert _layer_strategy("late", 2) == [0, 1]
+
+
+def test_strategy_middle_standard() -> None:
+    # n=12, mid=6 → [5, 6, 7]
+    assert _layer_strategy("middle", 12) == [5, 6, 7]
+
+
+def test_strategy_middle_small_n() -> None:
+    # n=3, mid=1 → [0, 1, 2]
+    result = _layer_strategy("middle", 3)
+    assert all(0 <= i < 3 for i in result)
+
+
+def test_strategy_unknown_raises() -> None:
+    with pytest.raises(ValueError, match="Unknown target_blocks"):
+        _layer_strategy("bogus", 12)
+
+
+# ---------------------------------------------------------------------- _inject: explicit indices
+
+
+def test_inject_explicit_indices_replaces_only_those_blocks(deep_vit) -> None:
+    DeflectModel(deep_vit, TransportConfig(target_blocks=[1, 3]))
+    assert type(deep_vit.blocks[0]).__name__ != "AdapterBlock"
+    assert type(deep_vit.blocks[1]).__name__ == "AdapterBlock"
+    assert type(deep_vit.blocks[2]).__name__ != "AdapterBlock"
+    assert type(deep_vit.blocks[3]).__name__ == "AdapterBlock"
+
+
+def test_inject_with_strategy_keyword(deep_vit) -> None:
+    # depth=8, "late" → [5, 6, 7]
+    DeflectModel(deep_vit, TransportConfig(target_blocks="late"))
+    for i in range(5):
+        assert type(deep_vit.blocks[i]).__name__ != "AdapterBlock"
+    for i in (5, 6, 7):
+        assert type(deep_vit.blocks[i]).__name__ == "AdapterBlock"
+
+
+def test_inject_none_targets_all_blocks(vit) -> None:
+    DeflectModel(vit, TransportConfig(target_blocks=None))
+    for blk in vit.blocks:
+        assert type(blk).__name__ == "AdapterBlock"
+
+
+def test_inject_empty_list_injects_nothing(vit) -> None:
+    DeflectModel(vit, TransportConfig(target_blocks=[]))
+    for blk in vit.blocks:
+        assert type(blk).__name__ != "AdapterBlock"
+
+
+def test_inject_via_layers_to_transform_fallback(vit) -> None:
+    """When ``target_blocks`` is None, ``layers_to_transform`` is used as fallback."""
+    cfg = TransportConfig(target_blocks=None, layers_to_transform=2)
+    DeflectModel(vit, cfg)
+    assert type(vit.blocks[2]).__name__ == "AdapterBlock"
+    # Other blocks untouched.
+    for i in (0, 1, 3):
+        assert type(vit.blocks[i]).__name__ != "AdapterBlock"
+
+
+def test_inject_layers_to_transform_list(vit) -> None:
+    cfg = TransportConfig(target_blocks=None, layers_to_transform=[0, 3])
+    DeflectModel(vit, cfg)
+    assert type(vit.blocks[0]).__name__ == "AdapterBlock"
+    assert type(vit.blocks[3]).__name__ == "AdapterBlock"
+    assert type(vit.blocks[1]).__name__ != "AdapterBlock"
+
+
+# ---------------------------------------------------------------------- rank_pattern
+
+
+def test_rank_pattern_overrides_hidden_dim_per_block(deep_vit) -> None:
+    """``rank_pattern={"1": 8}`` overrides ``hidden_dim`` for block 1 only."""
+    cfg = TransportConfig(target_blocks=[0, 1], hidden_dim=4, rank_pattern={"1": 8})
+    DeflectModel(deep_vit, cfg)
+    blk0_attn = deep_vit.blocks[0].attn
+    blk1_attn = deep_vit.blocks[1].attn
+    # Block 0: hidden_dim=4 → Sequential(4→3*embed_dim)
+    assert isinstance(blk0_attn.hr_qkv, nn.Sequential)
+    assert blk0_attn.hr_qkv[0].out_features == 4
+    # Block 1: rank_pattern overrides to 8.
+    assert isinstance(blk1_attn.hr_qkv, nn.Sequential)
+    assert blk1_attn.hr_qkv[0].out_features == 8
+
+
+def test_rank_pattern_none_gives_full_rank(vit) -> None:
+    """Without ``hidden_dim`` and without ``rank_pattern``, all blocks get full-rank QKV."""
+    cfg = TransportConfig(target_blocks=[0], hidden_dim=None)
+    DeflectModel(vit, cfg)
+    assert isinstance(vit.blocks[0].attn.hr_qkv, nn.Linear)
+
+
+# ---------------------------------------------------------------------- _share_hr_qkv
+
+
+def test_shared_hr_qkv_same_object_across_blocks(deep_vit) -> None:
+    cfg = TransportConfig(target_blocks=[0, 1, 2], shared=True)
+    DeflectModel(deep_vit, cfg)
+    first = deep_vit.blocks[0].attn.hr_qkv
+    for idx in (1, 2):
+        assert deep_vit.blocks[idx].attn.hr_qkv is first
+
+
+def test_unshared_hr_qkv_different_objects(deep_vit) -> None:
+    cfg = TransportConfig(target_blocks=[0, 1, 2], shared=False)
+    DeflectModel(deep_vit, cfg)
+    a = deep_vit.blocks[0].attn.hr_qkv
+    b = deep_vit.blocks[1].attn.hr_qkv
+    assert a is not b
+
+
+def test_shared_single_block_no_error(vit) -> None:
+    """``shared=True`` with a single target block is a no-op (guarded by ``len > 1``)."""
+    cfg = TransportConfig(target_blocks=[0], shared=True)
+    DeflectModel(vit, cfg)  # must not raise
+
+
+def test_shared_low_rank_qkv_same_object(deep_vit) -> None:
+    """Sharing must work for Sequential (low-rank) hr_qkv, not just Linear."""
+    cfg = TransportConfig(target_blocks=[0, 1], shared=True, hidden_dim=4)
+    DeflectModel(deep_vit, cfg)
+    assert deep_vit.blocks[0].attn.hr_qkv is deep_vit.blocks[1].attn.hr_qkv
+
+
+# ---------------------------------------------------------------------- T_map
+
+
+def test_t_map_false_gives_identity(vit) -> None:
+    cfg = TransportConfig(target_blocks=[0], t_map=False)
+    model = DeflectModel(vit, cfg)
+    tuner = model._tuners["default"]
+    assert isinstance(tuner._injected["t_map"], nn.Identity)
+
+
+def test_t_map_low_rank_gives_sequential(vit) -> None:
+    cfg = TransportConfig(target_blocks=[0], t_map="low_rank", t_map_dim=32)
+    model = DeflectModel(vit, cfg)
+    tuner = model._tuners["default"]
+    t_map = tuner._injected["t_map"]
+    assert isinstance(t_map, nn.Sequential)
+
+
+def test_t_map_low_rank_depth(vit) -> None:
+    """The low-rank T_map MLP must have the right number of layers (5 Linear + 4 ReLU = 9 children)."""
+    cfg = TransportConfig(target_blocks=[0], t_map="low_rank", t_map_dim=32)
+    model = DeflectModel(vit, cfg)
+    tuner = model._tuners["default"]
+    t_map = tuner._injected["t_map"]
+    linears = [m for m in t_map if isinstance(m, nn.Linear)]
+    assert len(linears) == 5
+
+
+# ---------------------------------------------------------------------- hr_cls_token
+
+
+def test_hr_cls_token_allocated_when_backbone_has_cls(vit_with_cls) -> None:
+    cfg = TransportConfig(target_blocks=[0], hr_cls_token=True)
+    model = DeflectModel(vit_with_cls, cfg)
+    tuner = model._tuners["default"]
+    param = tuner.hr_cls_token()
+    assert param is not None
+    assert isinstance(param, torch.nn.Parameter)
+
+
+def test_hr_cls_token_initialized_from_backbone(vit_with_cls) -> None:
+    """The HR CLS token must be initialized from ``backbone.cls_token.data``."""
+    cfg = TransportConfig(target_blocks=[0], hr_cls_token=True)
+    model = DeflectModel(vit_with_cls, cfg)
+    tuner = model._tuners["default"]
+    hr_cls = tuner.hr_cls_token()
+    assert hr_cls is not None
+    assert torch.equal(hr_cls.data, vit_with_cls.cls_token.data)
+
+
+def test_hr_cls_token_none_when_disabled(vit_with_cls) -> None:
+    cfg = TransportConfig(target_blocks=[0], hr_cls_token=False)
+    model = DeflectModel(vit_with_cls, cfg)
+    tuner = model._tuners["default"]
+    assert tuner.hr_cls_token() is None
+
+
+def test_hr_cls_token_none_when_backbone_lacks_cls(vit) -> None:
+    """When the backbone has no ``cls_token``, the parameter is not allocated (even if ``hr_cls_token=True``)."""
+    cfg = TransportConfig(target_blocks=[0], hr_cls_token=True)
+    model = DeflectModel(vit, cfg)
+    tuner = model._tuners["default"]
+    assert tuner.hr_cls_token() is None
+
+
+# ---------------------------------------------------------------------- preprocess_hr
+
+
+def test_preprocess_hr_matches_lr_norm(vit) -> None:
+    """After ``preprocess_hr`` (Identity T_map), each token's HR norm equals the LR norm."""
+    cfg = TransportConfig(target_blocks=[0], t_map=False)
+    model = DeflectModel(vit, cfg)
+    tuner = model._tuners["default"]
+
+    torch.manual_seed(0)
+    lr = torch.randn(2, 5, 16)
+    hr = torch.randn(2, 5, 16) * 10.0  # deliberately different scale
+
+    hr_out = tuner.preprocess_hr(lr, hr)
+    hr_norms = torch.linalg.norm(hr_out, dim=-1)
+    lr_norms = torch.linalg.norm(lr, dim=-1)
+    torch.testing.assert_close(hr_norms, lr_norms)
+
+
+def test_preprocess_hr_raises_on_nan(vit) -> None:
+    cfg = TransportConfig(target_blocks=[0], t_map=False)
+    model = DeflectModel(vit, cfg)
+    tuner = model._tuners["default"]
+
+    lr = torch.randn(2, 5, 16)
+    hr = torch.full((2, 5, 16), float("nan"))
+    with pytest.raises(ValueError, match="NaN"):
+        tuner.preprocess_hr(lr, hr)
+
+
+# ---------------------------------------------------------------------- remove
+
+
+def test_remove_restores_original_blocks(deep_vit) -> None:
+    cfg = TransportConfig(target_blocks=[1, 3])
+    model = DeflectModel(deep_vit, cfg)
+    tuner = model._tuners["default"]
+    saved = dict(tuner._original_blocks)
+    tuner.remove()
+    for idx, original in saved.items():
+        assert deep_vit.blocks[idx] is original
+
+
+def test_remove_clears_injected_state(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    tuner = model._tuners["default"]
+    assert tuner._injected
+    tuner.remove()
+    assert not tuner._injected
+    assert not tuner._original_blocks
+
+
+# ---------------------------------------------------------------------- backbone resolution
+
+
+def test_resolves_via_model_blocks(vit) -> None:
+    DeflectModel(vit, TransportConfig(target_blocks=[0]))  # vit.blocks present — must not raise
+
+
+def test_resolves_via_backbone_blocks(detector) -> None:
+    DeflectModel(detector, TransportConfig(target_blocks=[0]))
+    assert type(detector.backbone.blocks[0]).__name__ == "AdapterBlock"
+
+
+def test_missing_backbone_raises_attribute_error() -> None:
+    naked = nn.Linear(8, 8)
+    with pytest.raises(AttributeError, match="DINO-style ViT"):
+        DeflectModel(naked, TransportConfig(target_blocks=[0]))
+
+
+# ---------------------------------------------------------------------- BaseTuner abstractions
+
+
+def test_base_tuner_is_abstract() -> None:
+    from deflect.tuners.tuners_utils import BaseTuner
+
+    with pytest.raises(TypeError):
+        BaseTuner(object(), object(), "x")  # type: ignore[abstract]
+
+
+def test_set_active_toggles_block_enabled_flag(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    tuner = model._tuners["default"]
+    tuner.set_active(False)
+    assert vit.blocks[0]._enabled is False
+    tuner.set_active(True)
+    assert vit.blocks[0]._enabled is True
+
+
+def test_set_enabled_propagates_to_blocks(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    tuner = model._tuners["default"]
+    tuner.set_enabled(False)
+    assert tuner.enabled is False
+    assert vit.blocks[0]._enabled is False
+
+
+def test_tuner_parameters_non_empty(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0, 1]))
+    tuner = model._tuners["default"]
+    params = list(tuner.parameters())
+    assert len(params) > 0
+    assert all(isinstance(p, torch.nn.Parameter) for p in params)
+
+
+# Keep explicit import alive.
+_ = TransportModel

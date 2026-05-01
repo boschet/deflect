@@ -1,0 +1,300 @@
+"""``save_pretrained`` / ``from_pretrained`` round-trip + safetensors↔.bin fallback.
+
+Inspired by PEFT's ``tests/test_loading_save_pretrained.py``: per-adapter
+directory layout, weight-file fallback when safetensors is unavailable, and
+state-dict equality after a clean reload.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from deflect import DeflectModel, TransportConfig
+from deflect.utils.save_and_load import (
+    SAFETENSORS_WEIGHTS_NAME,
+    WEIGHTS_NAME,
+    _rewrite_adapter_prefix,
+    get_deflect_model_state_dict,
+    load_deflect_weights,
+    set_deflect_model_state_dict,
+)
+from conftest import FakeViT
+
+HAS_SAFETENSORS = importlib.util.find_spec("safetensors") is not None
+
+
+# ---------------------------------------------------------------------- helpers
+
+
+def _state_equal(a: dict, b: dict) -> bool:
+    if set(a) != set(b):
+        return False
+    return all(torch.allclose(a[k], b[k]) for k in a)
+
+
+def _make_model(*, seed: int = 42, target_blocks: list[int] | None = None, **kw) -> tuple[FakeViT, DeflectModel]:
+    torch.manual_seed(seed)
+    base = FakeViT()
+    cfg = TransportConfig(target_blocks=target_blocks if target_blocks is not None else [0], **kw)
+    return base, DeflectModel(base, cfg)
+
+
+# ---------------------------------------------------------------------- directory layout
+
+
+def test_save_pretrained_creates_per_adapter_subdirectory(tmp_path, vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.save_pretrained(tmp_path)
+    assert (tmp_path / "default").is_dir()
+    assert (tmp_path / "default" / "deflect_config.json").is_file()
+
+
+def test_save_pretrained_weight_file_exists(tmp_path, vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.save_pretrained(tmp_path)
+    sub = tmp_path / "default"
+    has_safetensors = (sub / SAFETENSORS_WEIGHTS_NAME).is_file()
+    has_bin = (sub / WEIGHTS_NAME).is_file()
+    assert has_safetensors or has_bin
+
+
+def test_save_pretrained_safetensors_extension_when_installed(tmp_path, vit) -> None:
+    if not HAS_SAFETENSORS:
+        pytest.skip("safetensors not installed")
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.save_pretrained(tmp_path, safe_serialization=True)
+    assert (tmp_path / "default" / SAFETENSORS_WEIGHTS_NAME).is_file()
+
+
+def test_save_pretrained_bin_extension_when_forced(tmp_path, vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.save_pretrained(tmp_path, safe_serialization=False)
+    assert (tmp_path / "default" / WEIGHTS_NAME).is_file()
+
+
+def test_save_pretrained_writes_each_adapter_separately(tmp_path, vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    model.save_pretrained(tmp_path)
+    assert (tmp_path / "default" / "deflect_config.json").is_file()
+    assert (tmp_path / "second" / "deflect_config.json").is_file()
+
+
+def test_selected_adapters_only_saves_named_adapter(tmp_path, vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    model.save_pretrained(tmp_path, selected_adapters=["second"])
+    assert not (tmp_path / "default").exists()
+    assert (tmp_path / "second" / "deflect_config.json").is_file()
+
+
+# ---------------------------------------------------------------------- round-trip: state dict equality
+
+
+def test_round_trip_adapter_params_equal(tmp_path) -> None:
+    torch.manual_seed(42)
+    base = FakeViT()
+    model = DeflectModel(base, TransportConfig(target_blocks=[0, 2], hidden_dim=4))
+
+    # Perturb adapter weights so they differ from initialization.
+    with torch.no_grad():
+        for p in model.deflect_parameters():
+            p.add_(0.1)
+    saved_state = get_deflect_model_state_dict(model)
+
+    model.save_pretrained(tmp_path)
+
+    torch.manual_seed(42)
+    fresh_base = FakeViT()
+    reloaded = DeflectModel.from_pretrained(fresh_base, tmp_path, adapter_name="default")
+    reloaded_state = get_deflect_model_state_dict(reloaded)
+
+    assert _state_equal(saved_state, reloaded_state)
+
+
+def test_from_pretrained_reads_config_correctly(tmp_path, vit) -> None:
+    cfg = TransportConfig(target_blocks=[1], hidden_dim=4, shared=False)
+    DeflectModel(vit, cfg).save_pretrained(tmp_path)
+
+    fresh = FakeViT()
+    reloaded = DeflectModel.from_pretrained(fresh, tmp_path, adapter_name="default")
+    loaded_cfg = reloaded.peft_config["default"]
+    assert loaded_cfg.hidden_dim == 4
+    assert loaded_cfg.target_blocks == [1]
+
+
+# ---------------------------------------------------------------------- error paths
+
+
+def test_from_pretrained_missing_weights_raises_file_not_found(tmp_path, vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.save_pretrained(tmp_path)
+    # Remove weight files to trigger the not-found branch.
+    sub = tmp_path / "default"
+    for name in (WEIGHTS_NAME, SAFETENSORS_WEIGHTS_NAME):
+        p = sub / name
+        if p.exists():
+            p.unlink()
+
+    fresh = FakeViT()
+    with pytest.raises(FileNotFoundError, match="No adapter weights"):
+        DeflectModel.from_pretrained(fresh, tmp_path, adapter_name="default")
+
+
+# ---------------------------------------------------------------------- .bin fallback
+
+
+def test_load_falls_back_to_bin_when_safetensors_absent(tmp_path, vit) -> None:
+    """If only the .bin file exists, loading must succeed."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    sub = tmp_path / "default"
+    sub.mkdir(parents=True)
+    model.peft_config["default"].save_pretrained(sub)
+    sd = get_deflect_model_state_dict(model)
+    torch.save(sd, sub / WEIGHTS_NAME)
+    assert not (sub / SAFETENSORS_WEIGHTS_NAME).exists()
+
+    fresh = FakeViT()
+    reloaded = DeflectModel.from_pretrained(fresh, tmp_path, adapter_name="default")
+    assert _state_equal(sd, get_deflect_model_state_dict(reloaded))
+
+
+# ---------------------------------------------------------------------- get_deflect_model_state_dict
+
+
+def test_get_state_dict_uses_active_adapter_by_default(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    # "second" is now the active adapter.
+    sd = get_deflect_model_state_dict(model)
+    assert all(k.startswith("second.") for k in sd)
+
+
+def test_get_state_dict_with_named_adapter(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    sd = get_deflect_model_state_dict(model, adapter_name="default")
+    assert all(k.startswith("default.") for k in sd)
+
+
+def test_get_state_dict_external_state_dict_filtered(vit) -> None:
+    """When ``state_dict`` argument is provided, only keys present in the adapter are returned."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    own_sd = get_deflect_model_state_dict(model, adapter_name="default")
+    # Add a noise key and pass as external state_dict.
+    extended = {**own_sd, "unrelated.key": torch.tensor(0.0)}
+    filtered = get_deflect_model_state_dict(model, state_dict=extended, adapter_name="default")
+    assert set(filtered) == set(own_sd)
+
+
+# ---------------------------------------------------------------------- set_deflect_model_state_dict
+
+
+def test_set_state_dict_returns_incompatible_keys(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    sd = get_deflect_model_state_dict(model, adapter_name="default")
+    result = set_deflect_model_state_dict(model, sd, adapter_name="default")
+    # Should be an _IncompatibleKeys NamedTuple.
+    assert hasattr(result, "missing_keys")
+    assert hasattr(result, "unexpected_keys")
+
+
+def test_set_state_dict_values_applied(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    sd = get_deflect_model_state_dict(model, adapter_name="default")
+    mutated = {k: v.clone() + 0.01 for k, v in sd.items()}
+    set_deflect_model_state_dict(model, mutated, adapter_name="default")
+    new_sd = get_deflect_model_state_dict(model, adapter_name="default")
+    for k in sd:
+        torch.testing.assert_close(new_sd[k], mutated[k])
+
+
+# ---------------------------------------------------------------------- _rewrite_adapter_prefix
+
+
+def test_rewrite_adapter_prefix_renames_leading_segment() -> None:
+    """A state dict saved as ``old.<rest>`` must load when the active adapter is ``new``."""
+    sd = {"old.block_0.attn.lr_qkv.weight": torch.zeros(4), "old.t_map": torch.zeros(2)}
+    rewritten = _rewrite_adapter_prefix(sd, "new")
+    assert set(rewritten) == {"new.block_0.attn.lr_qkv.weight", "new.t_map"}
+
+
+def test_rewrite_adapter_prefix_values_unchanged() -> None:
+    t = torch.arange(4, dtype=torch.float)
+    sd = {"alpha.x": t}
+    rewritten = _rewrite_adapter_prefix(sd, "beta")
+    torch.testing.assert_close(rewritten["beta.x"], t)
+
+
+def test_rewrite_adapter_prefix_keys_without_dot_unchanged() -> None:
+    """Keys with no dot separator are kept as-is."""
+    sd = {"nodot": torch.zeros(1)}
+    rewritten = _rewrite_adapter_prefix(sd, "whatever")
+    assert "nodot" in rewritten
+
+
+def test_saved_as_old_loads_under_new_name(tmp_path) -> None:
+    """Full flow: save as adapter name 'old', reload under 'new'."""
+    torch.manual_seed(0)
+    base = FakeViT()
+    model = DeflectModel(base, TransportConfig(target_blocks=[0]), adapter_name="old")
+    saved_sd = get_deflect_model_state_dict(model, adapter_name="old")
+
+    # Manually write a .bin with the "old" prefix.
+    sub = tmp_path / "new"
+    sub.mkdir(parents=True)
+    model.peft_config["old"].save_pretrained(sub)
+    torch.save(saved_sd, sub / WEIGHTS_NAME)
+
+    torch.manual_seed(0)
+    fresh = FakeViT()
+    fresh_model = DeflectModel(fresh, TransportConfig(target_blocks=[0]), adapter_name="new")
+    result = load_deflect_weights(fresh_model, sub, "new")
+    # _rewrite_adapter_prefix handles the old→new rename: no incoming key should
+    # be unexpected. (``missing_keys`` lists frozen submodules we deliberately
+    # don't save — that's expected, not a load failure.)
+    assert result.unexpected_keys == []
+    # The renamed adapter weights load identically.
+    fresh_sd = get_deflect_model_state_dict(fresh_model, adapter_name="new")
+    for k, v in saved_sd.items():
+        renamed = k.replace("old.", "new.", 1)
+        assert renamed in fresh_sd
+        assert torch.allclose(fresh_sd[renamed], v)
+
+
+# ---------------------------------------------------------------------- unfreeze save/load (PEFT-parity fix #2)
+
+
+def test_unfrozen_norm2_survives_save_load_round_trip(tmp_path) -> None:
+    """``unfreeze=['norm2']`` makes norm2 trainable; its weights must round-trip.
+
+    Regression test: prior to the fix, ``_filter_adapter_state`` filtered by
+    ``adapter_layer_names = ('attn',)`` only, silently dropping trained norm2
+    weights from the saved state dict.
+    """
+    torch.manual_seed(0)
+    base = FakeViT()
+    cfg = TransportConfig(target_blocks=[0], unfreeze=["norm2"])
+    model = DeflectModel(base, cfg)
+
+    # Perturb norm2 (and hr_qkv) so they differ from initialization.
+    blk = base.blocks[0]
+    with torch.no_grad():
+        blk.norm2.weight.add_(0.5)
+        blk.norm2.bias.add_(0.5)
+
+    model.save_pretrained(tmp_path)
+    sd = get_deflect_model_state_dict(model)
+    norm2_keys = [k for k in sd if "norm2" in k]
+    assert norm2_keys, "norm2 weights must appear in the saved state dict when unfrozen"
+
+    torch.manual_seed(0)
+    fresh = FakeViT()
+    reloaded = DeflectModel.from_pretrained(fresh, tmp_path, adapter_name="default", is_trainable=True)
+    fresh_blk = fresh.blocks[0]
+    assert torch.allclose(fresh_blk.norm2.weight, blk.norm2.weight)
+    assert torch.allclose(fresh_blk.norm2.bias, blk.norm2.bias)
