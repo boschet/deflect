@@ -89,13 +89,15 @@ contract; real checkpoints still need to match that layout or be shimmed before 
 ## Tests
 
 ```bash
-pytest tests/    # 171 tests, ~2 s
+pytest tests/    # 193 tests
 ```
 
-The suite uses synthetic ViT and detector fixtures that match the required block layout, so tests stay
-fast and offline. It validates registry behavior, adapter lifecycle, dual-stream block math,
-save/load, safetensors fallback, and task wrapper dispatch; it does not claim real-checkpoint DINO
-integration coverage.
+Most of the suite uses synthetic ViT and detector fixtures that match the required block layout, so it
+stays fast and offline — validating registry behavior, adapter lifecycle, dual-stream block math,
+save/load, safetensors fallback, and task wrapper dispatch. `tests/test_e2e.py` adds an end-to-end pass
+on a real timm `vit_small` (random-init, offline; falls back to a constructed ViT if timm is absent)
+that checks the DEFLECT equations against an independent oracle plus the full train/save/load lifecycle.
+None of it claims real-checkpoint DINO integration coverage.
 
 The synthetic tests lock down the library contract. Real DINO/timm checkpoints still need integration
 validation around positional embeddings, caller-side dual-stream forwarding, and any model-specific
