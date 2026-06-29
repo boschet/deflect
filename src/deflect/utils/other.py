@@ -26,7 +26,13 @@ def prepare_model_for_deflect_training(
 def cast_mixed_precision_params(model: nn.Module, dtype: torch.dtype) -> None:
     """Cast non-trainable params to ``dtype``; force adapters (trainable params) to fp32 for stability.
 
-    Mirrors :func:`peft.utils.cast_mixed_precision_params`.
+    Mirrors :func:`peft.utils.cast_mixed_precision_params` exactly. The result
+    deliberately mixes dtypes (frozen base in ``dtype``, trainable adapters in
+    fp32) to cut memory while keeping training stable, and — as in PEFT — is meant
+    to be driven by automatic mixed precision (Lightning's AMP / ``torch.autocast``
+    on GPU). Run eagerly without AMP, the dual-stream forward raises a
+    dtype-mismatch ``RuntimeError`` where the low- and high-resolution streams
+    meet; this is the PEFT contract, not a deflect-specific defect.
     """
     for p in model.parameters():
         if p.requires_grad:

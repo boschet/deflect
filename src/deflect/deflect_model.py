@@ -18,6 +18,7 @@ from .config import DeflectConfig
 from .mapping import (
     DEFLECT_TYPE_TO_CONFIG_MAPPING,
     DEFLECT_TYPE_TO_TUNER_MAPPING,
+    MODEL_TYPE_TO_DEFLECT_MODEL_MAPPING,
     register_task_model,
 )
 from .utils.save_and_load import (
@@ -82,8 +83,11 @@ class DeflectModel(nn.Module):
             if name not in self._tuners:
                 msg = f"Adapter {name!r} not found. Known: {list(self._tuners)}"
                 raise ValueError(msg)
+        # set_enabled (not set_active) so each tuner's ``enabled`` flag tracks the
+        # active set. Otherwise a deactivated adapter keeps ``enabled=True`` and
+        # ``disable_adapter()`` would re-activate it on exit when restoring state.
         for name, tuner in self._tuners.items():
-            tuner.set_active(name in names)
+            tuner.set_enabled(name in names)
         self._active_adapters = names
 
     def delete_adapter(self, adapter_name: str) -> None:
@@ -124,6 +128,23 @@ class DeflectModel(nn.Module):
             self._tuners[name].merge()
 
     def merge_and_unload(self) -> nn.Module:
+        """Fuse adapters into the base, then return the bare base model.
+
+        Refuses for activation-space tuners: their :meth:`merge_adapter` is a
+        no-op, so the "merged" model would silently be the *un-adapted* base — a
+        footgun. Use :meth:`unload` if you explicitly want the un-adapted base, or
+        keep the wrapper and drive the dual-stream forward.
+        """
+        unmergeable = [name for name, t in self._tuners.items() if not t.mergeable]
+        if unmergeable:
+            msg = (
+                f"merge_and_unload() cannot fuse activation-space adapter(s) {unmergeable} "
+                "into the base weights: DEFLECT modifies activations, not weights, so there "
+                "is nothing to merge. Use unload() to drop the adapter and recover the "
+                "un-adapted base model, or keep the DeflectModel wrapper and drive the "
+                "dual-stream forward (see the TransportModel module docstring)."
+            )
+            raise RuntimeError(msg)
         self.merge_adapter()
         return self.unload()
 
@@ -138,6 +159,16 @@ class DeflectModel(nn.Module):
     # -------------------------------------------------------------- forward
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
+        """Passthrough to the base model (mirrors ``peft.PeftModel.forward``).
+
+        Fully transparent for the base/disabled path: under
+        :meth:`disable_adapter` the wrapped backbone runs as the un-adapted model.
+        An **enabled** dual-stream tuner (Transport) cannot run from a
+        single-tensor backbone forward — there is no HR stream to supply — so the
+        injected ``AdapterBlock`` raises a ``RuntimeError`` directing the caller to
+        drive the dual-stream block loop (``preprocess_hr`` + ``hr_cls_token``; see
+        ``tuners/transport/model.py``) or use :meth:`disable_adapter`.
+        """
         return self.base_model(*args, **kwargs)
 
     # -------------------------------------------------------------- params
@@ -163,10 +194,13 @@ class DeflectModel(nn.Module):
 
     def _mark_modules_to_save(self, config: DeflectConfig) -> None:
         names = config.modules_to_save or []
+        # Under inference_mode everything stays frozen, including modules_to_save
+        # (mirrors PEFT, where inference_mode freezes the whole adapted model).
+        requires_grad = not config.inference_mode
         for module_name, module in self.base_model.named_modules():
             if module_name in names:
                 for p in module.parameters():
-                    p.requires_grad = True
+                    p.requires_grad = requires_grad
 
     # -------------------------------------------------------------- save / load
 
@@ -207,7 +241,10 @@ class DeflectModel(nn.Module):
         cfg = cfg_cls.from_pretrained(path)
         if not is_trainable:
             cfg.inference_mode = True
-        wrapped = cls(model, cfg, adapter_name=adapter_name)
+        # Dispatch to the task-typed wrapper recorded in the config (mirrors
+        # peft.PeftModel.from_pretrained), falling back to the called class.
+        model_cls = MODEL_TYPE_TO_DEFLECT_MODEL_MAPPING.get(cfg.task_type or "", cls)
+        wrapped = model_cls(model, cfg, adapter_name=adapter_name)
         load_deflect_weights(wrapped, path, adapter_name)
         return wrapped
 

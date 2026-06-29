@@ -61,6 +61,11 @@ class BaseTuner(ABC):
     docstring).
     """
 
+    # Whether ``merge`` can fuse this adapter into the base weights. Activation-space
+    # tuners (Transport) cannot, so ``DeflectModel.merge_and_unload`` refuses rather
+    # than silently returning an un-adapted model. Weight-space tuners set this True.
+    mergeable: bool = False
+
     def __init__(self, model: nn.Module, config: DeflectConfig, adapter_name: str) -> None:
         self.model = model
         self.config = config
@@ -118,8 +123,15 @@ class BaseTuner(ABC):
             p.requires_grad = value
 
     def parameters(self) -> Iterator[nn.Parameter]:
+        # Dedup shared parameters (``shared=True`` reuses one ``hr_qkv`` across
+        # blocks): yielding it once keeps optimizer param groups and trainable
+        # counts correct. Mirrors ``nn.Module.parameters``' memoization.
+        seen: set[int] = set()
         for m in self._injected.values():
-            yield from m.parameters()
+            for p in m.parameters():
+                if id(p) not in seen:
+                    seen.add(id(p))
+                    yield p
 
     def state_dict(self, prefix: str = "") -> dict[str, Any]:
         out: dict[str, Any] = {}

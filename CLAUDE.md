@@ -40,7 +40,11 @@ Skipped:
 <invariants>
 - Base model is **frozen on construction** by `DeflectModel.__init__`.
 - Tuner injection is **reversible** — `tuner.remove()` restores original modules.
-- `forward(*args, **kwargs)` of `DeflectModel` is a transparent passthrough.
+- `forward(*args, **kwargs)` of `DeflectModel` is a transparent passthrough for the
+  base/disabled path (under `disable_adapter()` the backbone runs un-adapted). An
+  **enabled** dual-stream tuner cannot run from a single-tensor passthrough — the
+  injected block raises a clear `RuntimeError`; callers must drive the dual-stream
+  loop (below) or use `disable_adapter()`.
 - For dual-stream tuners (Transport): the wrapped backbone forward signature is
   `(lr_embedding, hr_embedding, pos_embedding)` — callers must respect this.
 - **In-tree adapter constraint**: tuners MUST swap adapter modules into the base
@@ -49,7 +53,8 @@ Skipped:
   / `.to(device)` / DDP. See `tuners/tuners_utils.py` module docstring.
 - For Transport: callers must invoke `tuner.preprocess_hr(lr, hr)` (T_map + HR-to-LR
   norm matching) and prepend the `tuner.hr_cls_token()` parameter before driving
-  the dual-stream block loop, replicating the original `forward_embeddings`.
+  the dual-stream block loop (the canonical caller pattern is documented in
+  `tuners/transport/model.py`).
 </invariants>
 
 <filename_divergences>

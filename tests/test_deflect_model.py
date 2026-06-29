@@ -173,6 +173,38 @@ def test_disable_adapter_restores_on_exception(vit) -> None:
     assert tuner.enabled is True
 
 
+def test_disable_adapter_passthrough_matches_base_model(vit) -> None:
+    """Behavioral: under ``disable_adapter()`` the single-tensor passthrough
+    reproduces the un-adapted base model exactly (PEFT's ``disable_adapter``
+    contract), not just a flipped ``enabled`` flag.
+    """
+    x = _x()
+    expected = vit(x).detach().clone()  # base-model output, captured before adaptation
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0, 2]))
+    with model.disable_adapter():
+        out = model(x)
+    torch.testing.assert_close(out, expected)
+
+
+def test_enabled_adapter_changes_forward_vs_disabled(vit) -> None:
+    """The disable gate is load-bearing: the enabled adapter must alter the output.
+
+    Driven through the dual-stream block loop (the legitimate caller path), the
+    enabled forward must differ from the disabled (base) forward.
+    """
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    tuner = model._tuners["default"]
+    lr = _x()
+    torch.manual_seed(1)
+    hr = torch.randn_like(lr)  # independent HR stream (not collinear with lr)
+
+    with model.disable_adapter():
+        disabled = vit.blocks[0](lr)  # base path, single tensor
+    hr_pp = tuner.preprocess_hr(lr, hr)
+    enabled = vit.blocks[0](lr, hr_pp)
+    assert not torch.allclose(enabled, disabled)
+
+
 # ---------------------------------------------------------------------- lifecycle: merge / unload
 
 
@@ -182,10 +214,12 @@ def test_merge_adapter_is_noop_no_error(vit) -> None:
     model.merge_adapter()  # should not raise
 
 
-def test_merge_and_unload_returns_base_model(vit) -> None:
+def test_merge_and_unload_refuses_activation_space_adapter(vit) -> None:
+    """Activation-space adapters cannot be fused; merge_and_unload must refuse
+    rather than silently hand back the un-adapted base model (a footgun)."""
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
-    base = model.merge_and_unload()
-    assert base is vit
+    with pytest.raises(RuntimeError, match="cannot fuse activation-space"):
+        model.merge_and_unload()
 
 
 def test_unload_returns_base_model(vit) -> None:
@@ -218,6 +252,19 @@ def test_forward_is_transparent_passthrough(vit) -> None:
     expected = vit(x)
     out = model(x)
     torch.testing.assert_close(out, expected)
+
+
+def test_forward_enabled_dual_stream_passthrough_raises(vit) -> None:
+    """An enabled Transport adapter cannot run via single-tensor passthrough.
+
+    The DINO backbone forward calls ``blk(x)`` with one tensor; an enabled
+    dual-stream ``AdapterBlock`` has no HR stream to consume, so it must raise a
+    clear, actionable ``RuntimeError`` (not a bare TypeError from the attention
+    reshape). ``disable_adapter()`` is the working single-tensor path.
+    """
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    with pytest.raises(RuntimeError, match="dual-stream"):
+        model(_x())
 
 
 # ---------------------------------------------------------------------- print_trainable_parameters
@@ -301,3 +348,51 @@ def test_cast_mixed_precision_upcasts_trainable_to_fp32(vit) -> None:
             assert p.dtype == torch.float32
         else:
             assert p.dtype == torch.bfloat16
+
+
+def test_cast_mixed_precision_forward_requires_amp(vit) -> None:
+    """After casting, the eager (no-AMP) dual-stream forward raises a clear dtype
+    error rather than silently producing wrong results. This is the PEFT contract:
+    the mixed-dtype model is meant to be driven under automatic mixed precision.
+    """
+    from deflect import cast_mixed_precision_params
+
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    tuner = model._tuners["default"]
+    cast_mixed_precision_params(model, dtype=torch.bfloat16)
+
+    lr = _x()
+    torch.manual_seed(1)
+    hr = tuner.preprocess_hr(lr, torch.randn_like(lr))
+    with pytest.raises(RuntimeError, match="dtype"):
+        vit.blocks[0](lr, hr)
+
+
+# ---------------------------------------------------------------------- inference_mode + modules_to_save (SE-25)
+
+
+def test_inference_mode_keeps_modules_to_save_frozen(vit) -> None:
+    """Regression (SE-25): inference_mode must freeze modules_to_save too, matching
+    PEFT (the whole adapted model is frozen for inference)."""
+    cfg = TransportConfig(target_blocks=[0], inference_mode=True, modules_to_save=["blocks.2"])
+    DeflectModel(vit, cfg)
+    for p in vit.blocks[2].parameters():
+        assert not p.requires_grad
+
+
+# ---------------------------------------------------------------------- set_adapter / disable interaction
+
+
+def test_set_adapter_then_disable_restores_active_set(vit) -> None:
+    """Regression: a deactivated adapter must stay disabled after a
+    ``disable_adapter()`` context exits — disable restores the prior *active set*,
+    not an all-enabled state."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    model.set_adapter("default")  # 'second' becomes inactive
+    assert model._tuners["second"].enabled is False
+    assert vit.blocks[1]._enabled is False
+    with model.disable_adapter():
+        pass
+    assert model._tuners["second"].enabled is False
+    assert vit.blocks[1]._enabled is False
