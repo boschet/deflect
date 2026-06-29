@@ -1,8 +1,8 @@
 """Transport (DEFLECT) tuner.
 
-Implements the dual-stream cross-attention method from
+An original implementation of the dual-stream cross-attention method described in
 "Parameter-Efficient Adaptation of Geospatial Foundation Models through
-Embedding Deflection" (arXiv:2503.09493, ``github.com/VMarsocci/DEFLECT``).
+Embedding Deflection" (arXiv:2503.09493).
 
 Self-registers on import so ``get_deflect_model`` can dispatch to it.
 """

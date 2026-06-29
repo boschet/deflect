@@ -9,9 +9,11 @@ from ...config import DeflectConfig
 
 @dataclass
 class TransportConfig(DeflectConfig):
-    """Mirrors :class:`peft.LoraConfig` in shape; fields match the DEFLECT paper.
+    """Mirrors :class:`peft.LoraConfig` in shape; fields parameterize the DEFLECT method.
 
-    Fields follow ``VMarsocci/DEFLECT/adapters/adapters.py::TransportAdapter``.
+    The knobs map onto the method of arXiv:2503.09493: the HR projection rank
+    (``hidden_dim``), weight sharing across adapted blocks (``shared``), the HR
+    pre-transform (``t_map``), and the trainable HR CLS token (``hr_cls_token``).
     """
 
     deflect_type: str = "TRANSPORT"
@@ -37,6 +39,3 @@ class TransportConfig(DeflectConfig):
         default=True,
         metadata={"help": "Allocate a trainable HR CLS token initialized from the backbone's CLS token."},
     )
-    # Note: original DEFLECT exposes `hr_scale` but never reads it on the working
-    # forward path (only in the buggy ``adapter_layers == [-1]`` branch). Omitted
-    # here to avoid dead config knobs.

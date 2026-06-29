@@ -1,22 +1,30 @@
-"""TransportModel: BaseTuner that swaps blocks for DEFLECT AdapterBlocks.
+"""TransportModel: a BaseTuner that swaps blocks for DEFLECT ``AdapterBlock``s.
 
-Owns the auxiliary trainable params that the original ``TransportAdapter``
-keeps on the wrapper (``T`` MLP and ``hr_cls_token``). Caller's forward loop:
+TRANSPORT is a dual-stream method, so the wrapper deliberately does not invent a
+full model forward. It injects ``AdapterBlock``s and owns the auxiliary trainable
+pieces (the HR pre-transform ``T_map`` and an optional trainable HR CLS token);
+the caller assembles the two streams and drives the block loop. The canonical
+caller pattern is:
 
     hr = tuner.preprocess_hr(lr_embedding, hr_embedding)         # T_map + norm match
     lr = lr_embedding + pos_embedding[:, 1:, :]                  # caller adds pos embed
-    if backbone.cls_token is not None:                           # caller prepends CLS
-        cls_lr = backbone.cls_token + pos_embedding[:, :1, :]
-        lr = torch.cat([cls_lr.expand(lr.size(0), -1, -1), lr], dim=1)
-        hr_cls = tuner.hr_cls_token()
+    if backbone.cls_token is not None:                           # prepend CLS to both streams
+        cls_lr = (backbone.cls_token + pos_embedding[:, :1, :]).expand(lr.size(0), -1, -1)
+        lr = torch.cat([cls_lr, lr], dim=1)
+        hr_cls = tuner.hr_cls_token()                            # None when hr_cls_token=False
+        if hr_cls is None:                                       # reuse frozen backbone CLS to align streams
+            hr_cls = backbone.cls_token
         hr = torch.cat([hr_cls.expand(hr.size(0), -1, -1), hr], dim=1)
     for blk in backbone.blocks:                                  # caller drives blocks
         lr = blk(lr, hr) if isinstance(blk, AdapterBlock) else blk(lr)
+    out = backbone.norm(lr)
 
-The ``adapter_layers == [-1]`` shared-block-expansion mode of the original
-(``adapters.py:563-578``) is intentionally not ported — it passes ``hr_scale``
-where ``unfreeze`` is expected and a nonexistent ``depth`` kwarg, and is just a
-degenerate case of ``shared=True`` with deeper sharing.
+The ``hr_cls`` guard matters when ``hr_cls_token=False`` leaves no trainable HR
+CLS: the LR stream still gets a CLS, so the frozen backbone CLS fills the HR slot
+to keep the two streams length-aligned for the cross-attention.
+
+See arXiv:2503.09493 for the method; the PEFT-shaped lifecycle (config / wrapper
+/ registry / save-load) mirrors Hugging Face PEFT (Apache-2.0).
 """
 
 from __future__ import annotations
@@ -43,8 +51,8 @@ class TransportModel(BaseTuner):
         * ``model.embed_dim`` — int
         * ``model.cls_token`` — ``nn.Parameter`` (when ``hr_cls_token=True``)
 
-    ``dino_mc``-style backbones (single ``drop_path``, no ``ls1``/``ls2``) are
-    NOT supported here — pre-shim the block before injection if needed.
+    Backbones with a single ``drop_path`` and no ``ls1``/``ls2`` are NOT supported
+    here — pre-shim the block before injection if needed.
     """
 
     config: TransportConfig
@@ -56,6 +64,15 @@ class TransportModel(BaseTuner):
 
         for layer_idx in layers:
             block = target.blocks[layer_idx]
+            if isinstance(block, AdapterBlock):
+                msg = (
+                    f"Block {layer_idx} is already wrapped by a Transport adapter. "
+                    "Overlapping Transport adapters on the same block are unsupported "
+                    "(the second injection would read the first adapter's "
+                    "UntangledAttention as if it were a plain attention module). "
+                    "Target disjoint blocks, or delete the existing adapter first."
+                )
+                raise RuntimeError(msg)
             self._original_blocks[layer_idx] = block
             adapter = AdapterBlock(
                 pretrained_block=block,
@@ -74,7 +91,7 @@ class TransportModel(BaseTuner):
     # ------------------------------------------------------------------ aux
 
     def _build_aux_modules(self, target: nn.Module) -> None:
-        """Build T_map MLP and HR CLS token. Mirrors ``TransportAdapter.__init__``."""
+        """Build the HR pre-transform (``T_map``) and the optional HR CLS token."""
         embed_dim = target.embed_dim
 
         if self.config.t_map == "low_rank":
@@ -99,12 +116,12 @@ class TransportModel(BaseTuner):
     # ------------------------------------------------------------------ helpers exposed to caller
 
     def preprocess_hr(self, lr_embedding: torch.Tensor, hr_embedding: torch.Tensor) -> torch.Tensor:
-        """Apply T_map and rescale HR norm to match LR norm.
+        """Pre-transform the HR stream and rescale it to match the LR norm.
 
-        Replicates ``TransportAdapter.forward_embeddings`` (steps 1-3 of the
-        original). Caller must invoke this before the block loop; per-block
-        renormalization inside ``AdapterBlock`` assumes both streams are
-        comparably scaled.
+        Applies ``T_map`` to the HR embedding, then rescales each token so the HR
+        norm equals the LR norm. Callers must invoke this before the block loop:
+        the per-block deflection (Eq. 12) assumes both streams enter at a
+        comparable scale.
         """
         hr = self._injected["t_map"](hr_embedding)
         if torch.isnan(hr).any():
@@ -147,10 +164,12 @@ class TransportModel(BaseTuner):
         return self.config.rank_pattern.get(str(layer_idx), self.config.hidden_dim)
 
     def _share_hr_qkv(self, layers: list[int], target: nn.Module) -> None:
-        # NOTE: original DEFLECT shares ``hr_qkv.weight`` and ``hr_qkv.bias`` separately
-        # (``adapters.py:591-596``), which AttributeErrors when ``hidden_dim`` makes
-        # ``hr_qkv`` a ``Sequential``. We share the whole module → equivalent for the
-        # full-rank case and strictly more correct for the low-rank case.
+        """Tie the HR projection across adapted blocks to one shared module.
+
+        Sharing the whole ``hr_qkv`` module works whether it is a ``Linear``
+        (full rank) or a ``Sequential`` (low rank); ``BaseTuner.parameters``
+        deduplicates the tied parameters so trainable counts stay correct.
+        """
         first = target.blocks[layers[0]].attn
         for idx in layers[1:]:
             target.blocks[idx].attn.hr_qkv = first.hr_qkv
