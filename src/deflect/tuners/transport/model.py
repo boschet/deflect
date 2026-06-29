@@ -47,7 +47,8 @@ class TransportModel(BaseTuner):
     Backbone contract (timm/DINOv2-style):
         * ``model.blocks`` — ``nn.ModuleList`` of transformer blocks
         * blocks expose ``norm1, norm2, ls1, ls2, drop_path1, drop_path2, mlp, attn``
-        * ``model.num_heads`` — int
+        * ``block.attn.num_heads`` — int (timm/DINOv2 keep head count per block);
+          a model-level ``model.num_heads`` is accepted as a fallback.
         * ``model.embed_dim`` — int
         * ``model.cls_token`` — ``nn.Parameter`` (when ``hr_cls_token=True``)
 
@@ -76,7 +77,7 @@ class TransportModel(BaseTuner):
             self._original_blocks[layer_idx] = block
             adapter = AdapterBlock(
                 pretrained_block=block,
-                num_heads=target.num_heads,
+                num_heads=self._num_heads(block, target),
                 unfreeze=self.config.unfreeze,
                 hidden_dim=self._rank_for_layer(layer_idx),
             )
@@ -87,6 +88,22 @@ class TransportModel(BaseTuner):
             self._share_hr_qkv(layers, target)
 
         self._build_aux_modules(target)
+
+    @staticmethod
+    def _num_heads(block: nn.Module, target: nn.Module) -> int:
+        """Head count from the block's attention (timm/DINOv2 keep it per block,
+        like ``embed_dim``), with a model-level ``num_heads`` fallback."""
+        num_heads = getattr(block.attn, "num_heads", None)
+        if num_heads is None:
+            num_heads = getattr(target, "num_heads", None)
+        if num_heads is None:
+            msg = (
+                "Cannot determine the attention head count: neither "
+                "block.attn.num_heads nor model.num_heads is set. ViT backbones "
+                "(timm/DINOv2) expose num_heads on the attention module."
+            )
+            raise AttributeError(msg)
+        return num_heads
 
     # ------------------------------------------------------------------ aux
 
