@@ -19,6 +19,8 @@ WEIGHTS_NAME = "deflect_model.bin"
 SAFETENSORS_WEIGHTS_NAME = "deflect_model.safetensors"
 # Back-compat alias for code that imported the old name (deprecated).
 WEIGHTS_NAME_PT = WEIGHTS_NAME
+# modules_to_save params are stored under ``<adapter>.modules_to_save.<module>.<param>``.
+_MODULES_TO_SAVE = "modules_to_save"
 
 if TYPE_CHECKING:
     from ..deflect_model import DeflectModel
@@ -44,18 +46,22 @@ def get_deflect_model_state_dict(
     path) from which the adapter params are extracted — useful when the caller
     collected weights through a different path (e.g. DeepSpeed). An already
     adapter-scoped dict is also accepted.
+
+    Base submodules named in ``modules_to_save`` are persisted too, under
+    ``<adapter>.modules_to_save.<module>.<param>`` keys read live from the model.
     """
     name = adapter_name or model.active_adapter
     tuner = model._tuners[name]
     own = tuner.state_dict(prefix=f"{name}.")
+    saved = _modules_to_save_state_dict(model, name)
     if state_dict is None:
-        return own
+        return {**own, **saved}
 
     # Map each adapter-scoped key to its real module path so values can be pulled
     # from a full ``model.state_dict()``. Falls back to the adapter-scoped key so
     # a pre-collected adapter dict still works.
     module_paths = {id(m): p for p, m in model.named_modules()}
-    out: dict[str, Any] = {}
+    out: dict[str, Any] = dict(saved)
     for key in own:
         rest = key[len(name) + 1 :]
         inj_name = next(n for n in tuner._injected if rest.startswith(f"{n}."))
@@ -81,8 +87,12 @@ def set_deflect_model_state_dict(
     """
     name = adapter_name or model.active_adapter
     rewritten = _rewrite_adapter_prefix(state_dict, name)
-    missing, unexpected = model._tuners[name].load_state_dict(rewritten, prefix=f"{name}.")
-    return _IncompatibleKeys(missing, unexpected)
+    marker = f"{name}.{_MODULES_TO_SAVE}."
+    tuner_sd = {k: v for k, v in rewritten.items() if not k.startswith(marker)}
+    saved_sd = {k: v for k, v in rewritten.items() if k.startswith(marker)}
+    missing, unexpected = model._tuners[name].load_state_dict(tuner_sd, prefix=f"{name}.")
+    saved_missing, saved_unexpected = _load_modules_to_save(model, name, saved_sd, marker)
+    return _IncompatibleKeys(missing + saved_missing, unexpected + saved_unexpected)
 
 
 def save_deflect_weights(
@@ -126,3 +136,42 @@ def _rewrite_adapter_prefix(state_dict: dict[str, Any], new_name: str) -> dict[s
         _, sep, tail = k.partition(".")
         out[f"{new_name}.{tail}" if sep else k] = v
     return out
+
+
+def _modules_to_save_modules(model: DeflectModel, name: str) -> list[tuple[str, Any]]:
+    """``(module_name, submodule)`` pairs the adapter marks trainable via ``modules_to_save``."""
+    configured = model.peft_config[name].modules_to_save or []
+    modules = dict(model.base_model.named_modules())
+    return [(n, modules[n]) for n in configured if n in modules]
+
+
+def _modules_to_save_state_dict(model: DeflectModel, name: str) -> dict[str, Any]:
+    """Live values of the adapter's ``modules_to_save`` submodules, adapter-scoped."""
+    out: dict[str, Any] = {}
+    for module_name, module in _modules_to_save_modules(model, name):
+        scope = f"{name}.{_MODULES_TO_SAVE}.{module_name}."
+        for param_key, value in module.state_dict().items():
+            out[f"{scope}{param_key}"] = value
+    return out
+
+
+def _load_modules_to_save(
+    model: DeflectModel, name: str, state_dict: dict[str, Any], marker: str
+) -> tuple[list[str], list[str]]:
+    """Copy ``modules_to_save`` values into the live base submodules.
+
+    Returns ``(missing, unexpected)`` keys, consistent with the tuner loader.
+    """
+    consumed: set[str] = set()
+    missing: list[str] = []
+    modules = dict(model.base_model.named_modules())
+    for module_name, _ in _modules_to_save_modules(model, name):
+        scope = f"{marker}{module_name}."
+        sub = {k.removeprefix(scope): v for k, v in state_dict.items() if k.startswith(scope)}
+        if not sub:
+            continue
+        consumed.update(f"{scope}{k}" for k in sub)
+        result = modules[module_name].load_state_dict(sub, strict=False)
+        missing.extend(f"{scope}{k}" for k in result.missing_keys)
+    unexpected = [k for k in state_dict if k not in consumed]
+    return missing, unexpected
