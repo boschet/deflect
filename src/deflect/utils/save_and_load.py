@@ -36,14 +36,37 @@ def get_deflect_model_state_dict(
 ) -> dict[str, Any]:
     """Return only adapter parameters for the given (or active) adapter.
 
-    If ``state_dict`` is provided, filter it down to keys belonging to the
-    adapter (mirrors PEFT, where the caller may pass a pre-collected dict).
+    With ``state_dict=None`` (the common case) the adapter's own values are
+    returned under adapter-scoped keys (``<adapter>.<module>.<param>``).
+
+    If ``state_dict`` is provided it is treated like PEFT's: a *full model*
+    state dict (the kind ``nn.Module.state_dict()`` produces, keyed by module
+    path) from which the adapter params are extracted — useful when the caller
+    collected weights through a different path (e.g. DeepSpeed). An already
+    adapter-scoped dict is also accepted.
     """
     name = adapter_name or model.active_adapter
-    own = model._tuners[name].state_dict(prefix=f"{name}.")
+    tuner = model._tuners[name]
+    own = tuner.state_dict(prefix=f"{name}.")
     if state_dict is None:
         return own
-    return {k: v for k, v in state_dict.items() if k in own}
+
+    # Map each adapter-scoped key to its real module path so values can be pulled
+    # from a full ``model.state_dict()``. Falls back to the adapter-scoped key so
+    # a pre-collected adapter dict still works.
+    module_paths = {id(m): p for p, m in model.named_modules()}
+    out: dict[str, Any] = {}
+    for key in own:
+        rest = key[len(name) + 1 :]
+        inj_name = next(n for n in tuner._injected if rest.startswith(f"{n}."))
+        sub_key = rest[len(inj_name) + 1 :]
+        prefix = module_paths.get(id(tuner._injected[inj_name]))
+        module_path = f"{prefix}.{sub_key}" if prefix is not None else None
+        if module_path is not None and module_path in state_dict:
+            out[key] = state_dict[module_path]
+        elif key in state_dict:
+            out[key] = state_dict[key]
+    return out
 
 
 def set_deflect_model_state_dict(

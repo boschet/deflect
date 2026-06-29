@@ -298,3 +298,50 @@ def test_unfrozen_norm2_survives_save_load_round_trip(tmp_path) -> None:
     fresh_blk = fresh.blocks[0]
     assert torch.allclose(fresh_blk.norm2.weight, blk.norm2.weight)
     assert torch.allclose(fresh_blk.norm2.bias, blk.norm2.bias)
+
+
+# ---------------------------------------------------------------------- adapter-scoped weights (SE-06)
+
+
+def test_saved_state_excludes_frozen_base_attention(vit) -> None:
+    """Regression (SE-06): saved adapter weights are HR-QKV-scoped. The frozen
+    ``lr_qkv``/``proj`` copies of the base attention must NOT be bundled in — they
+    are redundant and would clobber a different base model on load."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    sd = get_deflect_model_state_dict(model)
+    assert sd, "expected adapter weights"
+    assert all("lr_qkv" not in k and "proj" not in k for k in sd)
+    assert any("hr_qkv" in k for k in sd)
+
+
+# ---------------------------------------------------------------------- full-model state_dict extraction (SE-24)
+
+
+def test_get_state_dict_extracts_from_full_model_state_dict(vit_with_cls) -> None:
+    """Regression (SE-24): passing a real ``model.state_dict()`` extracts the
+    adapter params (previously silently returned ``{}``). Covers all key kinds:
+    in-tree adapter block, off-tree T_map, and off-tree hr_cls."""
+    model = DeflectModel(
+        vit_with_cls,
+        TransportConfig(target_blocks=[0], t_map="low_rank", t_map_dim=8, hr_cls_token=True),
+    )
+    own = get_deflect_model_state_dict(model)
+    from_full = get_deflect_model_state_dict(model, state_dict=model.state_dict())
+    assert from_full, "must not silently return {} for a real model"
+    assert set(from_full) == set(own)
+    for k in own:
+        torch.testing.assert_close(from_full[k], own[k])
+
+
+# ---------------------------------------------------------------------- from_pretrained task dispatch (SE-22)
+
+
+def test_from_pretrained_dispatches_on_task_type(tmp_path) -> None:
+    """Regression (SE-22): from_pretrained must honor the saved config's task_type."""
+    from deflect.deflect_model import DeflectModelForDetection
+
+    torch.manual_seed(0)
+    base = FakeViT()
+    DeflectModel(base, TransportConfig(target_blocks=[0], task_type="DETECTION")).save_pretrained(tmp_path)
+    reloaded = DeflectModel.from_pretrained(FakeViT(), tmp_path, adapter_name="default")
+    assert isinstance(reloaded, DeflectModelForDetection)
