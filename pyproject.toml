@@ -45,7 +45,7 @@ package-dir = { "" = "src" }
 where = ["src"]
 include = ["deflect*"]
 
-# Tooling — same conventions as mlcore/quickdet
+# Tooling — same conventions as mlcore
 [tool.ruff]
 line-length = 120
 target-version = "py312"
