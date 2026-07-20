@@ -98,6 +98,8 @@ ignore = [
   "N806",     # non-lowercase vars (B, C, H, W) - ML convention
   "PLR0913",  # too many arguments - ML models need many params
   "PTH123",   # builtin-open - not always worth changing
+  "RUF001",   # ambiguous unicode (× etc.) in strings - UTF-8 used intentionally
+  "RUF002",   # ambiguous unicode in docstrings - UTF-8 used intentionally
   "RUF003",   # ambiguous unicode - false positives in comments
   "RET504",   # unnecessary assignment before return - clearer code
   "SIM108",   # ternary operator - if/else often clearer with comments
