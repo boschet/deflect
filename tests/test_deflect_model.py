@@ -61,8 +61,8 @@ def test_unfreeze_default_keeps_norm2_frozen(vit) -> None:
 def test_inference_mode_freezes_adapter_params(vit) -> None:
     cfg = TransportConfig(target_blocks=[0], inference_mode=True)
     model = DeflectModel(vit, cfg)
-    tuner = model._tuners["default"]
-    for p in tuner.parameters():
+    tuner = model.tuners["default"]
+    for p in tuner.adapter_parameters():
         assert not p.requires_grad
 
 
@@ -96,9 +96,9 @@ def test_active_adapters_property_returns_list(vit) -> None:
 def test_add_adapter_overwrites_on_duplicate(vit) -> None:
     """``add_adapter`` re-injects when the name already exists (matches PEFT)."""
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
-    first_tuner = model._tuners["default"]
+    first_tuner = model.tuners["default"]
     model.add_adapter("default", TransportConfig(target_blocks=[1]))
-    assert model._tuners["default"] is not first_tuner
+    assert model.tuners["default"] is not first_tuner
     assert model.peft_config["default"].target_blocks == [1]
 
 
@@ -135,7 +135,7 @@ def test_delete_adapter_removes_from_peft_config(vit) -> None:
     model.add_adapter("second", TransportConfig(target_blocks=[1]))
     model.delete_adapter("default")
     assert "default" not in model.peft_config
-    assert "default" not in model._tuners
+    assert "default" not in model.tuners
 
 
 def test_delete_adapter_restores_block(vit) -> None:
@@ -158,7 +158,7 @@ def test_delete_active_adapter_switches_to_remaining(vit) -> None:
 
 def test_disable_adapter_context_toggles_enabled(vit) -> None:
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     assert tuner.enabled is True
     with model.disable_adapter():
         assert tuner.enabled is False
@@ -167,7 +167,7 @@ def test_disable_adapter_context_toggles_enabled(vit) -> None:
 
 def test_disable_adapter_restores_on_exception(vit) -> None:
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     with pytest.raises(RuntimeError), model.disable_adapter():
         raise RuntimeError("boom")
     assert tuner.enabled is True
@@ -193,7 +193,7 @@ def test_enabled_adapter_changes_forward_vs_disabled(vit) -> None:
     enabled forward must differ from the disabled (base) forward.
     """
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     lr = _x()
     torch.manual_seed(1)
     hr = torch.randn_like(lr)  # independent HR stream (not collinear with lr)
@@ -303,17 +303,13 @@ def test_deflect_parameters_named_adapter(vit) -> None:
 
 
 def test_aux_modules_discovered_via_model_parameters(vit_with_cls) -> None:
-    """T_map and hr_cls_token live off-tree but must appear in ``DeflectModel.parameters()``.
-
-    Regression test for the in-tree-injection violation: prior to the fix, aux
-    modules held only in ``BaseTuner._injected`` would not be discovered by
-    ``model.parameters()``, ``.to(device)``, or DDP.
-    """
+    """T_map and hr_cls_token live outside the blocks but must appear in
+    ``DeflectModel.parameters()`` (and so reach ``.to(device)`` and DDP)."""
     cfg = TransportConfig(target_blocks=[0], t_map="low_rank", t_map_dim=8, hr_cls_token=True)
     model = DeflectModel(vit_with_cls, cfg)
 
     discovered_ids = {id(p) for p in model.parameters()}
-    aux = model._tuners["default"]._aux_holder
+    aux = model.tuners["default"].aux
     aux_ids = {id(p) for p in aux.parameters()}
 
     assert aux_ids, "aux holder should contain T_map / hr_cls parameters"
@@ -325,7 +321,7 @@ def test_to_device_propagates_to_aux_modules(vit_with_cls) -> None:
     cfg = TransportConfig(target_blocks=[0], t_map="low_rank", t_map_dim=8)
     model = DeflectModel(vit_with_cls, cfg)
     model.to(torch.float64)
-    aux = model._tuners["default"]._aux_holder
+    aux = model.tuners["default"].aux
     for p in aux.parameters():
         assert p.dtype == torch.float64
 
@@ -358,7 +354,7 @@ def test_cast_mixed_precision_forward_requires_amp(vit) -> None:
     from deflect import cast_mixed_precision_params
 
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     cast_mixed_precision_params(model, dtype=torch.bfloat16)
 
     lr = _x()
@@ -390,11 +386,11 @@ def test_set_adapter_then_disable_restores_active_set(vit) -> None:
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
     model.add_adapter("second", TransportConfig(target_blocks=[1]))
     model.set_adapter("default")  # 'second' becomes inactive
-    assert model._tuners["second"].enabled is False
+    assert model.tuners["second"].enabled is False
     assert vit.blocks[1]._enabled is False
     with model.disable_adapter():
         pass
-    assert model._tuners["second"].enabled is False
+    assert model.tuners["second"].enabled is False
     assert vit.blocks[1]._enabled is False
 
 
@@ -404,7 +400,7 @@ def test_set_adapter_then_disable_restores_active_set(vit) -> None:
 def test_merge_and_unload_merges_then_unloads_mergeable_adapters(vit, monkeypatch) -> None:
     """A weight-space tuner (``mergeable=True``) is merged, then unloaded."""
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     merged: list[bool] = []
     monkeypatch.setattr(type(tuner), "mergeable", True)
     monkeypatch.setattr(tuner, "merge", lambda: merged.append(True))
@@ -435,7 +431,7 @@ def test_dtype_round_trip_keeps_every_module_consistent(vit_with_cls) -> None:
     model = DeflectModel(vit_with_cls, cfg)
     model.double()
     assert {p.dtype for p in model.parameters()} == {torch.float64}
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     lr = _x().double()
     hr = tuner.preprocess_hr(lr, torch.randn_like(lr))
     assert vit_with_cls.blocks[0](lr, hr).dtype == torch.float64
@@ -455,3 +451,44 @@ def test_get_base_layer_returns_the_original_block(vit) -> None:
     original = vit.blocks[0]
     DeflectModel(vit, TransportConfig(target_blocks=[0]))
     assert vit.blocks[0].get_base_layer() is original
+
+
+# ---------------------------------------------------------------------- module tree: reachability and keys
+
+
+def test_every_adapter_module_is_reachable_from_the_wrapper(vit_with_cls) -> None:
+    cfg = TransportConfig(target_blocks=[0, 2], hidden_dim=4, unfreeze=["norm2"], t_map="low_rank", t_map_dim=8)
+    model = DeflectModel(vit_with_cls, cfg)
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    reachable = {id(m) for m in model.modules()}
+    for tuner in model.tuners.values():
+        assert all(id(module) in reachable for _, module in tuner.adapter_modules())
+        assert all(id(layer) in reachable for layer in tuner.layers.values())
+    reachable_params = {id(p) for p in model.parameters()}
+    assert all(id(p) in reachable_params for p in model.deflect_parameters())
+
+
+def test_wrapper_state_dict_keys_are_the_documented_set(vit_with_cls) -> None:
+    """Adapted blocks keep the pretrained block under ``base_layer`` and add
+    ``attn.hr_qkv``; aux modules live under ``tuners.<adapter>.aux``."""
+    base_keys = set(vit_with_cls.state_dict())
+    cfg = TransportConfig(target_blocks=[0], hidden_dim=None, t_map="low_rank", t_map_dim=4)
+    model = DeflectModel(vit_with_cls, cfg)
+    adapted = {k.replace("blocks.0.", "blocks.0.base_layer.", 1) if k.startswith("blocks.0.") else k for k in base_keys}
+    expected = (
+        {f"base_model.{k}" for k in adapted}
+        | {"base_model.blocks.0.attn.hr_qkv.weight", "base_model.blocks.0.attn.hr_qkv.bias"}
+        | {f"tuners.default.aux.t_map.{i}.{p}" for i in (0, 2, 4, 6, 8) for p in ("weight", "bias")}
+        | {"tuners.default.aux.hr_cls.hr_cls_token"}
+    )
+    assert set(model.state_dict()) == expected
+
+
+def test_unload_releases_adapter_modules(vit_with_cls) -> None:
+    """Regression (DF-A12): after ``unload()`` the wrapper no longer holds the
+    adapters' aux modules (T_map, HR CLS) or their configs."""
+    model = DeflectModel(vit_with_cls, TransportConfig(target_blocks=[0], t_map="low_rank", t_map_dim=8))
+    base = model.unload()
+    assert {id(p) for p in model.parameters()} == {id(p) for p in base.parameters()}
+    assert model.peft_config == {}
+    assert model.active_adapters == []

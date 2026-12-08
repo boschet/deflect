@@ -1,22 +1,29 @@
 """Base classes for DEFLECT tuners. Mirrors :mod:`peft.tuners.tuners_utils`.
 
-**Off-tree adapter constraint.** Tuner subclasses MUST inject their adapter
-modules into the base model's submodule tree (e.g. swap into
-``base_model.blocks[i]``). ``DeflectModel.parameters()`` and ``.to(device)``
-walk the base model — adapter modules held *only* in ``self._injected`` would
-not be discovered. ``BaseTuner`` itself is not an ``nn.Module``: this is a
-deliberate simplification, valid only because every tuner satisfies the
-in-tree-injection contract. Document deviations explicitly.
+**Module-tree contract.** Everything an adapter creates is reachable through
+``nn.Module`` traversal, so ``parameters()``, ``.to()``/``.double()``, DDP and
+``state_dict`` see it:
+
+* a ``BaseTunerLayer`` is swapped into the base model in place of the module it
+  adapts, which it keeps as its registered ``base_layer``;
+* a ``BaseTuner`` is itself an ``nn.Module`` that owns the adapter's auxiliary
+  modules (``aux``), i.e. those that do not belong to a single layer. The
+  wrapper registers it, so its ``aux`` is part of the wrapper's tree.
+
+A tuner keeps ``layers`` (path in the base model -> swapped-in layer) only as an
+index; the layers themselves live in the base model's tree.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING
 
-import torch.nn as nn
+from torch import nn
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from ..config import DeflectConfig
 
 
@@ -25,8 +32,8 @@ class BaseTunerLayer(nn.Module):
 
     Mirrors :class:`peft.tuners.tuners_utils.BaseTunerLayer`: the adapted module
     is kept as ``base_layer``. Subclasses set ``adapter_layer_names`` to the
-    submodule paths that constitute the adapter; save/load uses them to filter the
-    state dict.
+    submodule paths the adapter owns; with ``trainable_base_names`` (submodules of
+    ``base_layer`` the adapter trains) they make up what is saved with the adapter.
     """
 
     adapter_layer_names: tuple[str, ...] = ()
@@ -42,6 +49,10 @@ class BaseTunerLayer(nn.Module):
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = enabled
 
+    def adapter_module_names(self) -> tuple[str, ...]:
+        """Paths (relative to this layer) of every submodule saved with the adapter."""
+        return (*self.adapter_layer_names, *(f"base_layer.{name}" for name in self.trainable_base_names))
+
     # PEFT parity: layer-level merge hooks. No-ops by default; activation-space
     # tuners (Transport) cannot fuse into base weights.
 
@@ -56,13 +67,12 @@ class BaseTunerLayer(nn.Module):
         return self.base_layer
 
 
-class BaseTuner(ABC):
-    """Owns adapter modules for one named adapter inside a wrapped base model.
+class BaseTuner(nn.Module, ABC):
+    """One named adapter: swaps ``BaseTunerLayer``s into a base model and owns its aux modules.
 
-    Mirrors :class:`peft.tuners.tuners_utils.BaseTuner`. Concrete tuners
-    implement ``_inject``, ``remove``, and (optionally) ``merge``. Adapter
-    modules MUST be reachable through the wrapped base model (see module
-    docstring).
+    Mirrors :class:`peft.tuners.tuners_utils.BaseTuner`, except that it does not
+    wrap the base model: it holds no reference to it, and ``remove`` takes it as
+    an argument. Concrete tuners implement ``_inject`` (and optionally ``merge``).
     """
 
     # Whether ``merge`` can fuse this adapter into the base weights. Activation-space
@@ -71,39 +81,28 @@ class BaseTuner(ABC):
     mergeable: bool = False
 
     def __init__(self, model: nn.Module, config: DeflectConfig, adapter_name: str) -> None:
-        self.model = model
+        super().__init__()
         self.config = config
         self.adapter_name = adapter_name
         self.enabled = True
-        self._injected: dict[str, nn.Module] = {}
-        self._aux_holder = nn.ModuleDict()
-        self._inject()
+        self.aux = nn.ModuleDict()
+        self.layers: dict[str, BaseTunerLayer] = {}
+        self._inject(model)
         if config.inference_mode:
-            self._set_requires_grad(False)
-
-    def aux_module_holder(self) -> nn.Module:
-        """Return an ``nn.Module`` holding aux adapter modules that don't live
-        in the base model tree (e.g. T_map, hr_cls). The wrapper registers it as
-        an ``nn.Module`` child so ``parameters()`` / ``.to(device)`` / DDP find them.
-        """
-        for name, m in self._injected.items():
-            if isinstance(m, nn.Module) and name not in self._aux_holder:
-                # Only register modules that are NOT already in the base model tree.
-                # Sentinel: layer subclasses of BaseTunerLayer are typically swapped in-place;
-                # bare Module / Sequential / Identity holders are not.
-                if not isinstance(m, BaseTunerLayer):
-                    self._aux_holder[name] = m
-        return self._aux_holder
+            for p in self.adapter_parameters():
+                p.requires_grad_(False)
 
     # ------------------------------------------------------------------ API
 
     @abstractmethod
-    def _inject(self) -> None:
-        """Wrap target blocks/modules with adapter layers in-place."""
+    def _inject(self, model: nn.Module) -> None:
+        """Swap adapter layers into ``model`` (recording them in ``layers``) and build ``aux``."""
 
-    @abstractmethod
-    def remove(self) -> None:
-        """Restore the base model to its pre-injection state."""
+    def remove(self, model: nn.Module) -> None:
+        """Restore the original modules into ``model``."""
+        for path, layer in self.layers.items():
+            model.set_submodule(path, layer.base_layer)
+        self.layers.clear()
 
     def merge(self) -> None:
         """Optional: fuse adapter weights into base. No-op by default."""
@@ -113,65 +112,23 @@ class BaseTuner(ABC):
 
     # ------------------------------------------------------------------ state
 
-    def set_active(self, active: bool) -> None:
-        for m in self._injected.values():
-            if isinstance(m, BaseTunerLayer):
-                m.set_enabled(active)
-
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = enabled
-        self.set_active(enabled)
+        for layer in self.layers.values():
+            layer.set_enabled(enabled)
 
-    def _set_requires_grad(self, value: bool) -> None:
-        for p in self.parameters():
-            p.requires_grad = value
+    def adapter_modules(self) -> Iterator[tuple[str, nn.Module]]:
+        """``(key, module)`` for every module saved with the adapter, keyed as in its checkpoint.
 
-    def parameters(self) -> Iterator[nn.Parameter]:
-        # Dedup shared parameters (``shared=True`` reuses one ``hr_qkv`` across
-        # blocks): yielding it once keeps optimizer param groups and trainable
-        # counts correct. Mirrors ``nn.Module.parameters``' memoization.
-        seen: set[int] = set()
-        for m in self._injected.values():
-            for p in m.parameters():
-                if id(p) not in seen:
-                    seen.add(id(p))
-                    yield p
+        Keys are ``layers.<path in the base model>.<path in the layer>`` and
+        ``aux.<name>``.
+        """
+        for path, layer in self.layers.items():
+            for name in layer.adapter_module_names():
+                yield f"layers.{path}.{name}", layer.get_submodule(name)
+        for name, module in self.aux.items():
+            yield f"aux.{name}", module
 
-    def state_dict(self, prefix: str = "") -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for name, m in self._injected.items():
-            sub_sd = _filter_adapter_state(m)
-            for k, v in sub_sd.items():
-                out[f"{prefix}{name}.{k}"] = v
-        return out
-
-    def load_state_dict(self, state_dict: dict[str, Any], prefix: str = "") -> tuple[list[str], list[str]]:
-        """Load adapter weights. Returns ``(missing_keys, unexpected_keys)`` per PEFT."""
-        missing: list[str] = []
-        unexpected: list[str] = list(state_dict.keys())
-        for name, m in self._injected.items():
-            scope = f"{prefix}{name}."
-            sub = {k.removeprefix(scope): v for k, v in state_dict.items() if k.startswith(scope)}
-            for k in sub:
-                unexpected.remove(f"{scope}{k}")
-            if sub:
-                result = m.load_state_dict(sub, strict=False)
-                missing.extend(f"{scope}{k}" for k in result.missing_keys)
-        return missing, unexpected
-
-
-def _filter_adapter_state(module: nn.Module) -> dict[str, Any]:
-    """Filter ``state_dict`` to genuinely-adapter parameters.
-
-    Two conditions union into the keep-set:
-      1. submodule attribute is named in ``adapter_layer_names`` (the new module
-         introduced by the adapter — e.g. ``UntangledAttention``);
-      2. the parameter is currently ``requires_grad=True`` (covers users who
-         call ``unfreeze=['norm2']`` to mark borrowed submodules trainable).
-    """
-    sd = module.state_dict()
-    if not isinstance(module, BaseTunerLayer) or not module.adapter_layer_names:
-        return sd
-    declared = tuple(f"{n}." for n in module.adapter_layer_names) + module.adapter_layer_names
-    trainable_keys = {n for n, p in module.named_parameters() if p.requires_grad}
-    return {k: v for k, v in sd.items() if k.startswith(declared) or k in trainable_keys}
+    def adapter_parameters(self) -> Iterator[nn.Parameter]:
+        """The adapter's parameters, each once (``shared=True`` ties modules across layers)."""
+        return nn.ModuleList(module for _, module in self.adapter_modules()).parameters()

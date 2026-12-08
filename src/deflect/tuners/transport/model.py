@@ -3,12 +3,12 @@
 TRANSPORT is a dual-stream method, so the wrapper deliberately does not invent a
 full model forward. It injects ``AdapterBlock``s and owns the auxiliary trainable
 pieces (the HR pre-transform ``T_map`` and an optional trainable HR CLS token);
-the caller assembles the two streams and drives the block loop. The canonical
-caller pattern is:
+the caller assembles the two streams and drives the block loop. With
+``tuner = deflect_model.tuners[adapter_name]``, the canonical caller pattern is:
 
     hr = tuner.preprocess_hr(lr_embedding, hr_embedding)         # T_map + norm match
     lr = lr_embedding + pos_embedding[:, 1:, :]                  # caller adds pos embed
-    if backbone.cls_token is not None:                           # prepend CLS to both streams
+    if getattr(backbone, "cls_token", None) is not None:         # prepend CLS to both streams
         cls_lr = (backbone.cls_token + pos_embedding[:, :1, :]).expand(lr.size(0), -1, -1)
         lr = torch.cat([cls_lr, lr], dim=1)
         hr_cls = tuner.hr_cls_token()                            # None when hr_cls_token=False
@@ -29,10 +29,10 @@ See arXiv:2503.09493 for the method; the PEFT-shaped lifecycle (config / wrapper
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
-import torch.nn as nn
+from torch import nn
 
 from ..tuners_utils import BaseTuner
 from .layer import AdapterBlock
@@ -44,13 +44,14 @@ if TYPE_CHECKING:
 class TransportModel(BaseTuner):
     """In-place block replacement for DINO-style ViT backbones.
 
-    Backbone contract (timm/DINOv2-style):
-        * ``model.blocks`` — ``nn.ModuleList`` of transformer blocks
+    Backbone contract (timm/DINOv2-style), at ``model`` or ``model.backbone``:
+        * ``blocks`` — ``nn.ModuleList`` of transformer blocks
         * blocks expose ``norm1, norm2, ls1, ls2, drop_path1, drop_path2, mlp, attn``
+          with ``attn.qkv`` and ``attn.proj``
         * ``block.attn.num_heads`` — int (timm/DINOv2 keep head count per block);
-          a model-level ``model.num_heads`` is accepted as a fallback.
-        * ``model.embed_dim`` — int
-        * ``model.cls_token`` — ``nn.Parameter`` (when ``hr_cls_token=True``)
+          a model-level ``num_heads`` is accepted as a fallback.
+        * ``embed_dim`` — int
+        * ``cls_token`` — ``nn.Parameter`` (when ``hr_cls_token=True``)
 
     Backbones with a single ``drop_path`` and no ``ls1``/``ls2`` are NOT supported
     here — pre-shim the block before injection if needed.
@@ -58,34 +59,34 @@ class TransportModel(BaseTuner):
 
     config: TransportConfig
 
-    def _inject(self) -> None:
-        target = self._resolve_backbone()
-        layers = self._resolve_layers(target)
-        self._original_blocks: dict[int, nn.Module] = {}
-
-        for layer_idx in layers:
-            block = target.blocks[layer_idx]
-            if isinstance(block, AdapterBlock):
+    def _inject(self, model: nn.Module) -> None:
+        prefix, target = self._resolve_backbone(model)
+        indices = self._resolve_layers(target)
+        for idx in indices:
+            if isinstance(target.blocks[idx], AdapterBlock):
                 msg = (
-                    f"Block {layer_idx} is already wrapped by a Transport adapter. "
+                    f"Block {idx} is already wrapped by a Transport adapter. "
                     "Overlapping Transport adapters on the same block are unsupported "
                     "(the second injection would read the first adapter's "
                     "UntangledAttention as if it were a plain attention module). "
                     "Target disjoint blocks, or delete the existing adapter first."
                 )
                 raise RuntimeError(msg)
-            self._original_blocks[layer_idx] = block
+
+        for idx in indices:
+            path = f"{prefix}blocks.{idx}"
+            block = model.get_submodule(path)
             adapter = AdapterBlock(
                 base_layer=block,
                 num_heads=self._num_heads(block, target),
                 unfreeze=self.config.unfreeze,
-                hidden_dim=self._rank_for_layer(layer_idx),
+                hidden_dim=self._rank_for_layer(idx),
             )
-            target.blocks[layer_idx] = adapter
-            self._injected[f"block_{layer_idx}"] = adapter
+            model.set_submodule(path, adapter)
+            self.layers[path] = adapter
 
-        if self.config.shared and len(layers) > 1:
-            self._share_hr_qkv(layers, target)
+        if self.config.shared and len(indices) > 1:
+            self._share_hr_qkv()
 
         self._build_aux_modules(target)
 
@@ -110,25 +111,29 @@ class TransportModel(BaseTuner):
     def _build_aux_modules(self, target: nn.Module) -> None:
         """Build the HR pre-transform (``T_map``) and the optional HR CLS token."""
         embed_dim = target.embed_dim
+        # Created on the backbone's device and dtype, like the HR projection.
+        reference = next(target.parameters(), None)
+        factory: dict[str, Any] = {} if reference is None else {"device": reference.device, "dtype": reference.dtype}
 
         if self.config.t_map == "low_rank":
             d = self.config.t_map_dim
             t_map: nn.Module = nn.Sequential(
-                nn.Linear(embed_dim, d), nn.ReLU(),
-                nn.Linear(d, d), nn.ReLU(),
-                nn.Linear(d, d), nn.ReLU(),
-                nn.Linear(d, d), nn.ReLU(),
-                nn.Linear(d, embed_dim),
+                nn.Linear(embed_dim, d, **factory),
+                nn.ReLU(),
+                nn.Linear(d, d, **factory),
+                nn.ReLU(),
+                nn.Linear(d, d, **factory),
+                nn.ReLU(),
+                nn.Linear(d, d, **factory),
+                nn.ReLU(),
+                nn.Linear(d, embed_dim, **factory),
             )
         else:
             t_map = nn.Identity()
-        self._injected["t_map"] = t_map
+        self.aux["t_map"] = t_map
 
         if self.config.hr_cls_token and getattr(target, "cls_token", None) is not None:
-            hr_cls = nn.Parameter(target.cls_token.data.clone(), requires_grad=True)
-            holder = nn.Module()
-            holder.register_parameter("hr_cls_token", hr_cls)
-            self._injected["hr_cls"] = holder
+            self.aux["hr_cls"] = nn.ParameterDict({"hr_cls_token": nn.Parameter(target.cls_token.detach().clone())})
 
     # ------------------------------------------------------------------ helpers exposed to caller
 
@@ -140,7 +145,7 @@ class TransportModel(BaseTuner):
         the per-block deflection (Eq. 12) assumes both streams enter at a
         comparable scale.
         """
-        hr = self._injected["t_map"](hr_embedding)
+        hr = self.aux["t_map"](hr_embedding)
         if torch.isnan(hr).any():
             msg = "NaN in HR embedding after T_map."
             raise ValueError(msg)
@@ -148,18 +153,19 @@ class TransportModel(BaseTuner):
         lr_norm = torch.linalg.norm(lr_embedding, dim=-1, keepdim=True)
         return hr / hr_norm * lr_norm
 
-    def hr_cls_token(self) -> torch.Tensor | None:
+    def hr_cls_token(self) -> nn.Parameter | None:
         """Return the trainable HR CLS parameter, or None if unallocated."""
-        holder = self._injected.get("hr_cls")
-        return None if holder is None else holder.hr_cls_token
+        return self.aux["hr_cls"]["hr_cls_token"] if "hr_cls" in self.aux else None
 
     # ------------------------------------------------------------------ resolution
 
-    def _resolve_backbone(self) -> nn.Module:
-        if hasattr(self.model, "blocks"):
-            return self.model
-        if hasattr(self.model, "backbone") and hasattr(self.model.backbone, "blocks"):
-            return self.model.backbone
+    @staticmethod
+    def _resolve_backbone(model: nn.Module) -> tuple[str, nn.Module]:
+        """``(path prefix, module)`` of the module holding ``blocks``."""
+        if hasattr(model, "blocks"):
+            return "", model
+        if hasattr(model, "backbone") and hasattr(model.backbone, "blocks"):
+            return "backbone.", model.backbone
         msg = "TransportModel requires `model.blocks` or `model.backbone.blocks` (DINO-style ViT)."
         raise AttributeError(msg)
 
@@ -180,24 +186,16 @@ class TransportModel(BaseTuner):
         """Per-block rank override via ``rank_pattern={"<idx>": <rank>}``."""
         return self.config.rank_pattern.get(str(layer_idx), self.config.hidden_dim)
 
-    def _share_hr_qkv(self, layers: list[int], target: nn.Module) -> None:
+    def _share_hr_qkv(self) -> None:
         """Tie the HR projection across adapted blocks to one shared module.
 
         Sharing the whole ``hr_qkv`` module works whether it is a ``Linear``
-        (full rank) or a ``Sequential`` (low rank); ``BaseTuner.parameters``
-        deduplicates the tied parameters so trainable counts stay correct.
+        (full rank) or a ``Sequential`` (low rank); ``adapter_parameters``
+        yields the tied parameters once.
         """
-        first = target.blocks[layers[0]].attn
-        for idx in layers[1:]:
-            target.blocks[idx].attn.hr_qkv = first.hr_qkv
-
-    def remove(self) -> None:
-        target = self._resolve_backbone()
-        for idx, original in self._original_blocks.items():
-            target.blocks[idx] = original
-        self._injected.clear()
-        self._original_blocks.clear()
-        self._aux_holder = nn.ModuleDict()  # drop registered aux modules too
+        first, *rest = (layer.attn for layer in self.layers.values())
+        for attn in rest:
+            attn.hr_qkv = first.hr_qkv
 
 
 def _layer_strategy(name: str, n: int) -> list[int]:

@@ -26,6 +26,8 @@ itself, and removing the adapter hands back the identical original module.
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -55,7 +57,7 @@ class UntangledAttention(nn.Module):
         self.scale = float(2 * self.head_dim) ** -0.5
 
         bias = base_attn.qkv.bias is not None
-        factory = {"device": weight.device, "dtype": weight.dtype}
+        factory: dict[str, Any] = {"device": weight.device, "dtype": weight.dtype}
         if hidden_dim is None:
             self.hr_qkv: nn.Module = nn.Linear(embed_dim, embed_dim * 3, bias=bias, **factory)
         else:

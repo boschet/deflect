@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any
 
 import torch.nn as nn
 
@@ -20,11 +20,10 @@ from .utils.save_and_load import (
     get_deflect_model_state_dict,
     load_deflect_weights,
     save_deflect_weights,
-    set_deflect_model_state_dict,
 )
 
 if TYPE_CHECKING:
-    from .tuners.tuners_utils import BaseTuner
+    from collections.abc import Iterator
 
 
 class DeflectModel(nn.Module):
@@ -37,56 +36,48 @@ class DeflectModel(nn.Module):
         adapter_name: str = "default",
     ) -> None:
         super().__init__()
-        self.base_model = model
-        # Attribute name kept as ``peft_config`` deliberately for cross-package muscle memory.
-        self.peft_config: dict[str, DeflectConfig] = {}
-        self._tuners: dict[str, BaseTuner] = {}
-        # nn.ModuleDict so off-tree adapter aux modules (T_map, hr_cls) get
-        # discovered by ``model.parameters()`` / ``.to(device)`` / DDP.
-        self._tuner_modules: nn.ModuleDict = nn.ModuleDict()
+        self.base_model = model.requires_grad_(False)
+        # One tuner per adapter. Registered, so each tuner's aux modules are part
+        # of this module's tree (``parameters()``, ``.to()``, DDP, ``state_dict``).
+        self.tuners: nn.ModuleDict = nn.ModuleDict()
         self._active_adapters: list[str] = [adapter_name]
 
-        self._freeze_base_model()
         self.add_adapter(adapter_name, deflect_config)
         self._mark_modules_to_save(deflect_config)
+
+    @property
+    def peft_config(self) -> dict[str, DeflectConfig]:
+        """Adapter configs by name, read from the tuners (name kept for PEFT muscle memory)."""
+        return {name: tuner.config for name, tuner in self.tuners.items()}
 
     # -------------------------------------------------------------- adapters
 
     def add_adapter(self, adapter_name: str, deflect_config: DeflectConfig) -> None:
         # Re-add overwrites: PEFT tolerates this, and so do we (uninstall first).
-        if adapter_name in self._tuners:
-            self._tuners.pop(adapter_name).remove()
-            self.peft_config.pop(adapter_name, None)
-
-        tuner = create_tuner(deflect_config, self.base_model, adapter_name)
-
-        self.peft_config[adapter_name] = deflect_config
-        self._tuners[adapter_name] = tuner
-        self._tuner_modules[adapter_name] = tuner.aux_module_holder()  # registers as nn.Module child
+        if adapter_name in self.tuners:
+            self.tuners.pop(adapter_name).remove(self.base_model)
+        self.tuners[adapter_name] = create_tuner(deflect_config, self.base_model, adapter_name)
         self._active_adapters = [adapter_name]
 
     def set_adapter(self, adapter_name: str | list[str]) -> None:
         names = [adapter_name] if isinstance(adapter_name, str) else list(adapter_name)
         for name in names:
-            if name not in self._tuners:
-                msg = f"Adapter {name!r} not found. Known: {list(self._tuners)}"
+            if name not in self.tuners:
+                msg = f"Adapter {name!r} not found. Known: {list(self.tuners)}"
                 raise ValueError(msg)
         # set_enabled (not set_active) so each tuner's ``enabled`` flag tracks the
         # active set. Otherwise a deactivated adapter keeps ``enabled=True`` and
         # ``disable_adapter()`` would re-activate it on exit when restoring state.
-        for name, tuner in self._tuners.items():
+        for name, tuner in self.tuners.items():
             tuner.set_enabled(name in names)
         self._active_adapters = names
 
     def delete_adapter(self, adapter_name: str) -> None:
-        self._tuners.pop(adapter_name).remove()
-        self.peft_config.pop(adapter_name, None)
-        if adapter_name in self._tuner_modules:
-            del self._tuner_modules[adapter_name]
+        self.tuners.pop(adapter_name).remove(self.base_model)
         if adapter_name in self._active_adapters:
             self._active_adapters.remove(adapter_name)
-        if not self._active_adapters and self._tuners:
-            self._active_adapters = [next(iter(self._tuners))]
+        if not self._active_adapters and self.tuners:
+            self._active_adapters = [next(iter(self.tuners))]
 
     @property
     def active_adapter(self) -> str:
@@ -98,22 +89,21 @@ class DeflectModel(nn.Module):
 
     @contextmanager
     def disable_adapter(self) -> Iterator[None]:
-        prev = {name: t.enabled for name, t in self._tuners.items()}
+        prev = {name: t.enabled for name, t in self.tuners.items()}
         try:
-            for t in self._tuners.values():
+            for t in self.tuners.values():
                 t.set_enabled(False)
             yield
         finally:
             for name, was_enabled in prev.items():
-                self._tuners[name].set_enabled(was_enabled)
+                self.tuners[name].set_enabled(was_enabled)
 
     # -------------------------------------------------------------- lifecycle
 
     def merge_adapter(self, adapter_names: list[str] | None = None) -> None:
         """Fuse adapter weights into base in place (no-op for activation-space tuners)."""
-        names = adapter_names or list(self._tuners)
-        for name in names:
-            self._tuners[name].merge()
+        for name in adapter_names or list(self.tuners):
+            self.tuners[name].merge()
 
     def merge_and_unload(self) -> nn.Module:
         """Fuse adapters into the base, then return the bare base model.
@@ -123,7 +113,7 @@ class DeflectModel(nn.Module):
         footgun. Use :meth:`unload` if you explicitly want the un-adapted base, or
         keep the wrapper and drive the dual-stream forward.
         """
-        unmergeable = [name for name, t in self._tuners.items() if not t.mergeable]
+        unmergeable = [name for name, t in self.tuners.items() if not t.mergeable]
         if unmergeable:
             msg = (
                 f"merge_and_unload() cannot fuse activation-space adapter(s) {unmergeable} "
@@ -137,8 +127,14 @@ class DeflectModel(nn.Module):
         return self.unload()
 
     def unload(self) -> nn.Module:
-        for tuner in self._tuners.values():
-            tuner.remove()
+        """Remove every adapter and return the base model with its original modules.
+
+        The wrapper is left without adapters (as after ``delete_adapter`` of each).
+        """
+        for tuner in self.tuners.values():
+            tuner.remove(self.base_model)
+        self.tuners.clear()
+        self._active_adapters = []
         return self.base_model
 
     def get_base_model(self) -> nn.Module:
@@ -170,15 +166,10 @@ class DeflectModel(nn.Module):
         )
 
     def deflect_parameters(self, adapter_name: str | None = None) -> Iterator[nn.Parameter]:
-        if adapter_name is None:
-            for tuner in self._tuners.values():
-                yield from tuner.parameters()
-        else:
-            yield from self._tuners[adapter_name].parameters()
-
-    def _freeze_base_model(self) -> None:
-        for p in self.base_model.parameters():
-            p.requires_grad = False
+        """Parameters of the named adapter, or of every adapter."""
+        tuners = self.tuners.values() if adapter_name is None else [self.tuners[adapter_name]]
+        for tuner in tuners:
+            yield from tuner.adapter_parameters()
 
     def _mark_modules_to_save(self, config: DeflectConfig) -> None:
         names = config.modules_to_save or []

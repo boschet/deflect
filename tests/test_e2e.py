@@ -255,7 +255,7 @@ def test_real_training_step_flows_grad_to_adapter_only() -> None:
     model = DeflectModel(
         backbone, TransportConfig(target_blocks=[0, 2, 5], hidden_dim=8, t_map="low_rank", t_map_dim=16)
     )
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     lr_e, hr_e, pos = _embeddings(backbone, seed=1)
 
     frozen_before = {n: p.detach().clone() for n, p in _frozen(model)}
@@ -307,7 +307,7 @@ def test_shared_hr_qkv_counted_once_and_trains() -> None:
         assert ids.count(id(p)) == 1
 
     # A training step still works through the shared weights.
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     lr_e, hr_e, pos = _embeddings(backbone, seed=2)
     before = {id(p): p.detach().clone() for p in shared.parameters()}
     opt = torch.optim.Adam([p for _, p in _trainable(model)], lr=1e-2)
@@ -357,7 +357,7 @@ def test_save_load_round_trip_reproduces_trained_output(tmp_path, safe_serializa
 
     cfg = TransportConfig(target_blocks=[0, 2], hidden_dim=8, t_map="low_rank", t_map_dim=16, hr_cls_token=True)
     model = DeflectModel(backbone, cfg)
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
 
     # "Train" by perturbing ONLY trainable (adapter) params -- the frozen base
     # weights must stay put so the fresh base matches them identically.
@@ -372,7 +372,7 @@ def test_save_load_round_trip_reproduces_trained_output(tmp_path, safe_serializa
     model.save_pretrained(sub, safe_serialization=safe_serialization)
 
     reloaded = DeflectModel.from_pretrained(fresh, sub, adapter_name="default")
-    rt = reloaded._tuners["default"]
+    rt = reloaded.tuners["default"]
     lr_e2, hr_e2, pos2 = _embeddings(fresh, seed=5)
     reloaded_out = _dual_stream_output(fresh, rt, lr_e2, hr_e2, pos2).detach()
 
@@ -423,7 +423,7 @@ def test_drop_path_no_nan_over_many_iterations() -> None:
     backbone.train()  # stochastic depth ACTIVE -- the regime that exposed the bug
     # Later blocks carry substantial drop probability under the linear schedule.
     model = DeflectModel(backbone, TransportConfig(target_blocks=[6, 8, 10], hidden_dim=8))
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     lr_e, hr_e, pos = _embeddings(backbone, batch=8, seed=9)
 
     opt = torch.optim.Adam([p for _, p in _trainable(model)], lr=1e-2)
@@ -452,7 +452,7 @@ def test_multi_adapter_add_set_delete() -> None:
     assert model.active_adapters == ["default", "second"]
 
     model.delete_adapter("second")
-    assert "second" not in model._tuners
+    assert "second" not in model.tuners
     assert "Adapter" not in type(backbone.blocks[1]).__name__  # block 1 restored
     assert type(backbone.blocks[0]).__name__ == "AdapterBlock"  # block 0 still adapted
 
@@ -464,7 +464,7 @@ def test_loading_with_is_trainable_false_freezes(tmp_path) -> None:
     fresh = _make_backbone()
     # default is_trainable=False -> inference_mode -> all adapter params frozen
     reloaded = DeflectModel.from_pretrained(fresh, tmp_path, adapter_name="default")
-    assert all(not p.requires_grad for p in reloaded._tuners["default"].parameters())
+    assert all(not p.requires_grad for p in reloaded.tuners["default"].adapter_parameters())
 
 
 # MATHEMATICAL CORRECTNESS: independent oracle for Eqs. 9/10/12

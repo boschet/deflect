@@ -15,7 +15,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from deflect import DeflectModel, TransportConfig
+from deflect import DeflectConfig, DeflectModel, TransportConfig
 from deflect.utils.save_and_load import (
     SAFETENSORS_WEIGHTS_NAME,
     WEIGHTS_NAME,
@@ -378,3 +378,77 @@ def test_from_pretrained_unknown_deflect_type_raises_value_error(tmp_path) -> No
     (sub / "deflect_config.json").write_text(json.dumps({"deflect_type": "NOPE"}))
     with pytest.raises(ValueError, match="Unknown deflect_type 'NOPE'"):
         DeflectModel.from_pretrained(FakeViT(), tmp_path)
+
+
+# ---------------------------------------------------------------------- adapter checkpoint layout and round trips
+
+
+def test_adapter_state_dict_keys_are_the_documented_set(vit_with_cls) -> None:
+    """``<adapter>.layers.<block path>.<module>``, ``<adapter>.aux.<name>``, and
+    ``<adapter>.modules_to_save.<module>`` -- nothing else."""
+    cfg = TransportConfig(
+        target_blocks=[0], unfreeze=["norm2"], t_map="low_rank", t_map_dim=4, modules_to_save=["blocks.3.norm1"]
+    )
+    model = DeflectModel(vit_with_cls, cfg)
+    expected = (
+        {f"default.layers.blocks.0.attn.hr_qkv.{p}" for p in ("weight", "bias")}
+        | {f"default.layers.blocks.0.base_layer.norm2.{p}" for p in ("weight", "bias")}
+        | {f"default.aux.t_map.{i}.{p}" for i in (0, 2, 4, 6, 8) for p in ("weight", "bias")}
+        | {"default.aux.hr_cls.hr_cls_token"}
+        | {f"default.modules_to_save.blocks.3.norm1.{p}" for p in ("weight", "bias")}
+    )
+    assert set(get_deflect_model_state_dict(model)) == expected
+
+
+def test_unfrozen_weights_survive_resave_after_from_pretrained(tmp_path) -> None:
+    """Regression: the saved set was read from live ``requires_grad``, so an
+    ``unfreeze``d module loaded with ``is_trainable=False`` (frozen) was dropped
+    from the next save. It is now derived from the config."""
+    torch.manual_seed(0)
+    model = DeflectModel(FakeViT(), TransportConfig(target_blocks=[0], unfreeze=["norm2"]))
+    model.save_pretrained(tmp_path)
+    reloaded = DeflectModel.from_pretrained(FakeViT(), tmp_path)
+    assert _state_equal(get_deflect_model_state_dict(model), get_deflect_model_state_dict(reloaded))
+
+
+@pytest.mark.parametrize("safe_serialization", [True, False])
+def test_exact_round_trip_reports_no_missing_or_unexpected_keys(tmp_path, safe_serialization) -> None:
+    """Regression: loading an exact checkpoint reported every frozen pretrained
+    weight of the adapted blocks as missing."""
+    torch.manual_seed(0)
+    cfg = TransportConfig(target_blocks=[0, 2], unfreeze=["norm2"])
+    DeflectModel(FakeViT(), cfg).save_pretrained(tmp_path, safe_serialization=safe_serialization)
+    fresh = DeflectModel(FakeViT(), TransportConfig(target_blocks=[0, 2], unfreeze=["norm2"]))
+    result = load_deflect_weights(fresh, tmp_path / "default", "default")
+    assert result.missing_keys == []
+    assert result.unexpected_keys == []
+
+
+def test_missing_adapter_keys_are_reported(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    sd = get_deflect_model_state_dict(model)
+    del sd["default.layers.blocks.0.attn.hr_qkv.bias"]
+    result = set_deflect_model_state_dict(model, sd)
+    assert result.missing_keys == ["default.layers.blocks.0.attn.hr_qkv.bias"]
+    assert result.unexpected_keys == []
+
+
+@pytest.mark.parametrize("safe_serialization", [True, False])
+def test_multi_adapter_round_trip(tmp_path, safe_serialization) -> None:
+    torch.manual_seed(0)
+    model = DeflectModel(FakeViT(), TransportConfig(target_blocks=[0], hidden_dim=4))
+    model.add_adapter("second", TransportConfig(target_blocks=[2], unfreeze=["norm2"]))
+    with torch.no_grad():
+        for p in model.deflect_parameters():
+            p.add_(0.1)
+    model.save_pretrained(tmp_path, safe_serialization=safe_serialization)
+
+    torch.manual_seed(0)
+    reloaded = DeflectModel.from_pretrained(FakeViT(), tmp_path, adapter_name="default")
+    reloaded.add_adapter("second", DeflectConfig.from_pretrained(tmp_path / "second"))
+    load_deflect_weights(reloaded, tmp_path / "second", "second")
+    for name in ("default", "second"):
+        assert _state_equal(
+            get_deflect_model_state_dict(model, adapter_name=name),
+            get_deflect_model_state_dict(reloaded, adapter_name=name),
+        )

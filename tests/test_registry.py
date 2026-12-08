@@ -52,8 +52,7 @@ def test_register_deflect_method_writes_both_dicts() -> None:
         deflect_type: str = "DUMMY_REG"
 
     class _DummyTuner(BaseTuner):
-        def _inject(self) -> None: ...
-        def remove(self) -> None: ...
+        def _inject(self, model) -> None: ...
 
     register_deflect_method("DUMMY_REG", _DummyConfig, _DummyTuner)
     try:
@@ -76,8 +75,7 @@ def test_register_deflect_method_overwrites_on_duplicate() -> None:
         deflect_type: str = "DUMMY_OW"
 
     class _Tuner(BaseTuner):
-        def _inject(self) -> None: ...
-        def remove(self) -> None: ...
+        def _inject(self, model) -> None: ...
 
     register_deflect_method("DUMMY_OW", _Cfg1, _Tuner)
     register_deflect_method("DUMMY_OW", _Cfg2, _Tuner)

@@ -172,15 +172,15 @@ def test_shared_low_rank_qkv_same_object(deep_vit) -> None:
 def test_t_map_false_gives_identity(vit) -> None:
     cfg = TransportConfig(target_blocks=[0], t_map=False)
     model = DeflectModel(vit, cfg)
-    tuner = model._tuners["default"]
-    assert isinstance(tuner._injected["t_map"], nn.Identity)
+    tuner = model.tuners["default"]
+    assert isinstance(tuner.aux["t_map"], nn.Identity)
 
 
 def test_t_map_low_rank_gives_sequential(vit) -> None:
     cfg = TransportConfig(target_blocks=[0], t_map="low_rank", t_map_dim=32)
     model = DeflectModel(vit, cfg)
-    tuner = model._tuners["default"]
-    t_map = tuner._injected["t_map"]
+    tuner = model.tuners["default"]
+    t_map = tuner.aux["t_map"]
     assert isinstance(t_map, nn.Sequential)
 
 
@@ -188,8 +188,8 @@ def test_t_map_low_rank_depth(vit) -> None:
     """The low-rank T_map MLP must have the right number of layers (5 Linear + 4 ReLU = 9 children)."""
     cfg = TransportConfig(target_blocks=[0], t_map="low_rank", t_map_dim=32)
     model = DeflectModel(vit, cfg)
-    tuner = model._tuners["default"]
-    t_map = tuner._injected["t_map"]
+    tuner = model.tuners["default"]
+    t_map = tuner.aux["t_map"]
     linears = [m for m in t_map if isinstance(m, nn.Linear)]
     assert len(linears) == 5
 
@@ -200,7 +200,7 @@ def test_t_map_low_rank_depth(vit) -> None:
 def test_hr_cls_token_allocated_when_backbone_has_cls(vit_with_cls) -> None:
     cfg = TransportConfig(target_blocks=[0], hr_cls_token=True)
     model = DeflectModel(vit_with_cls, cfg)
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     param = tuner.hr_cls_token()
     assert param is not None
     assert isinstance(param, torch.nn.Parameter)
@@ -210,7 +210,7 @@ def test_hr_cls_token_initialized_from_backbone(vit_with_cls) -> None:
     """The HR CLS token must be initialized from ``backbone.cls_token.data``."""
     cfg = TransportConfig(target_blocks=[0], hr_cls_token=True)
     model = DeflectModel(vit_with_cls, cfg)
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     hr_cls = tuner.hr_cls_token()
     assert hr_cls is not None
     assert torch.equal(hr_cls.data, vit_with_cls.cls_token.data)
@@ -219,7 +219,7 @@ def test_hr_cls_token_initialized_from_backbone(vit_with_cls) -> None:
 def test_hr_cls_token_none_when_disabled(vit_with_cls) -> None:
     cfg = TransportConfig(target_blocks=[0], hr_cls_token=False)
     model = DeflectModel(vit_with_cls, cfg)
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     assert tuner.hr_cls_token() is None
 
 
@@ -227,7 +227,7 @@ def test_hr_cls_token_none_when_backbone_lacks_cls(vit) -> None:
     """When the backbone has no ``cls_token``, the parameter is not allocated (even if ``hr_cls_token=True``)."""
     cfg = TransportConfig(target_blocks=[0], hr_cls_token=True)
     model = DeflectModel(vit, cfg)
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     assert tuner.hr_cls_token() is None
 
 
@@ -238,7 +238,7 @@ def test_preprocess_hr_matches_lr_norm(vit) -> None:
     """After ``preprocess_hr`` (Identity T_map), each token's HR norm equals the LR norm."""
     cfg = TransportConfig(target_blocks=[0], t_map=False)
     model = DeflectModel(vit, cfg)
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
 
     torch.manual_seed(0)
     lr = torch.randn(2, 5, 16)
@@ -253,7 +253,7 @@ def test_preprocess_hr_matches_lr_norm(vit) -> None:
 def test_preprocess_hr_raises_on_nan(vit) -> None:
     cfg = TransportConfig(target_blocks=[0], t_map=False)
     model = DeflectModel(vit, cfg)
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
 
     lr = torch.randn(2, 5, 16)
     hr = torch.full((2, 5, 16), float("nan"))
@@ -265,22 +265,26 @@ def test_preprocess_hr_raises_on_nan(vit) -> None:
 
 
 def test_remove_restores_original_blocks(deep_vit) -> None:
-    cfg = TransportConfig(target_blocks=[1, 3])
-    model = DeflectModel(deep_vit, cfg)
-    tuner = model._tuners["default"]
-    saved = dict(tuner._original_blocks)
-    tuner.remove()
-    for idx, original in saved.items():
+    originals = {1: deep_vit.blocks[1], 3: deep_vit.blocks[3]}
+    model = DeflectModel(deep_vit, TransportConfig(target_blocks=[1, 3]))
+    model.tuners["default"].remove(deep_vit)
+    for idx, original in originals.items():
         assert deep_vit.blocks[idx] is original
 
 
-def test_remove_clears_injected_state(vit) -> None:
+def test_remove_clears_layer_index(vit) -> None:
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
-    tuner = model._tuners["default"]
-    assert tuner._injected
-    tuner.remove()
-    assert not tuner._injected
-    assert not tuner._original_blocks
+    tuner = model.tuners["default"]
+    assert list(tuner.layers) == ["blocks.0"]
+    tuner.remove(vit)
+    assert not tuner.layers
+
+
+def test_layers_are_indexed_by_path_in_the_base_model(detector) -> None:
+    model = DeflectModel(detector, TransportConfig(target_blocks=[0, 2]))
+    tuner = model.tuners["default"]
+    assert list(tuner.layers) == ["backbone.blocks.0", "backbone.blocks.2"]
+    assert all(detector.get_submodule(path) is layer for path, layer in tuner.layers.items())
 
 
 # ---------------------------------------------------------------------- backbone resolution
@@ -311,18 +315,9 @@ def test_base_tuner_is_abstract() -> None:
         BaseTuner(object(), object(), "x")  # type: ignore[abstract]
 
 
-def test_set_active_toggles_block_enabled_flag(vit) -> None:
-    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
-    tuner = model._tuners["default"]
-    tuner.set_active(False)
-    assert vit.blocks[0]._enabled is False
-    tuner.set_active(True)
-    assert vit.blocks[0]._enabled is True
-
-
 def test_set_enabled_propagates_to_blocks(vit) -> None:
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     tuner.set_enabled(False)
     assert tuner.enabled is False
     assert vit.blocks[0]._enabled is False
@@ -330,8 +325,8 @@ def test_set_enabled_propagates_to_blocks(vit) -> None:
 
 def test_tuner_parameters_non_empty(vit) -> None:
     model = DeflectModel(vit, TransportConfig(target_blocks=[0, 1]))
-    tuner = model._tuners["default"]
-    params = list(tuner.parameters())
+    tuner = model.tuners["default"]
+    params = list(tuner.adapter_parameters())
     assert len(params) > 0
     assert all(isinstance(p, torch.nn.Parameter) for p in params)
 
@@ -362,7 +357,7 @@ def test_shared_hr_qkv_params_not_duplicated(deep_vit) -> None:
     """``shared=True`` reuses one hr_qkv across blocks; tuner.parameters() must
     yield it once (otherwise optimizers/trainable counts double-count)."""
     model = DeflectModel(deep_vit, TransportConfig(target_blocks=[0, 1, 2], shared=True))
-    params = list(model._tuners["default"].parameters())
+    params = list(model.tuners["default"].adapter_parameters())
     assert len(params) == len({id(p) for p in params})
 
 
@@ -398,7 +393,7 @@ def _drive_blocks(backbone, lr, hr):
 
 def test_documented_caller_loop_with_cls(vit_with_cls) -> None:
     model = DeflectModel(vit_with_cls, TransportConfig(target_blocks=[0]))
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     torch.manual_seed(0)
     lr, hr, pos = torch.randn(2, 5, 16), torch.randn(2, 5, 16), torch.randn(1, 6, 16)
     lr_s, hr_s = _assemble_streams(vit_with_cls, tuner, lr, hr, pos)
@@ -407,7 +402,7 @@ def test_documented_caller_loop_with_cls(vit_with_cls) -> None:
 
 def test_documented_caller_loop_no_cls_backbone_keeps_length(vit) -> None:
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     lr, hr, pos = torch.randn(2, 5, 16), torch.randn(2, 5, 16), torch.randn(1, 6, 16)
     lr_s, hr_s = _assemble_streams(vit, tuner, lr, hr, pos)
     assert lr_s.shape == hr_s.shape == (2, 5, 16)
@@ -418,7 +413,7 @@ def test_documented_caller_loop_hr_cls_disabled_does_not_crash(vit_with_cls) -> 
     length-aligned (frozen fallback) and run end-to-end, not crash on ``None.expand``."""
     cfg = TransportConfig(target_blocks=[0, 1, 2, 3], hr_cls_token=False)
     model = DeflectModel(vit_with_cls, cfg)
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     torch.manual_seed(0)
     lr, hr, pos = torch.randn(2, 5, 16), torch.randn(2, 5, 16), torch.randn(1, 6, 16)
     lr_s, hr_s = _assemble_streams(vit_with_cls, tuner, lr, hr, pos)
@@ -429,7 +424,7 @@ def test_documented_caller_loop_hr_cls_disabled_does_not_crash(vit_with_cls) -> 
 def test_documented_caller_loop_differs_from_disabled(vit_with_cls) -> None:
     """The documented loop runs end-to-end and differs from the disabled path."""
     model = DeflectModel(vit_with_cls, TransportConfig(target_blocks=[0, 1, 2, 3]))
-    tuner = model._tuners["default"]
+    tuner = model.tuners["default"]
     torch.manual_seed(0)
     lr = torch.randn(2, 5, 16)
     torch.manual_seed(1)
