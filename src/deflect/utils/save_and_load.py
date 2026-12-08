@@ -22,16 +22,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
+from ..constants import ADAPTER_SECTIONS, MODULES_TO_SAVE, SAFETENSORS_WEIGHTS_NAME, WEIGHTS_NAME
 from .other import modules_to_save
-
-# Naming follows PEFT's convention: ``WEIGHTS_NAME`` is the .bin (torch) file,
-# ``SAFETENSORS_WEIGHTS_NAME`` is the safetensors file.
-WEIGHTS_NAME = "deflect_model.bin"
-SAFETENSORS_WEIGHTS_NAME = "deflect_model.safetensors"
-# Back-compat alias for code that imported the old name (deprecated).
-WEIGHTS_NAME_PT = WEIGHTS_NAME
-MODULES_TO_SAVE = "modules_to_save"
-ADAPTER_SECTIONS = ("layers", "aux", MODULES_TO_SAVE)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable

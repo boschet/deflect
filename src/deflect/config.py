@@ -8,11 +8,12 @@ in the same directory.
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+import warnings
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
-CONFIG_NAME = "deflect_config.json"
+from .constants import CONFIG_NAME, TaskType
 
 
 @dataclass
@@ -84,8 +85,6 @@ class DeflectConfig:
         self._validate_task_type()
 
     def _validate_task_type(self) -> None:
-        from .constants import TaskType
-
         if self.task_type is None:
             return
         valid = {v for k, v in vars(TaskType).items() if not k.startswith("_") and isinstance(v, str)}
@@ -117,11 +116,9 @@ class DeflectConfig:
 
         deflect_type = data.get("deflect_type")
         target_cls = DEFLECT_TYPE_TO_CONFIG_MAPPING.get(deflect_type, cls)
-        valid_fields = target_cls.__dataclass_fields__
+        valid_fields = {f.name for f in fields(target_cls)}
         unknown = [k for k in data if k not in valid_fields]
         if unknown:
-            import warnings
-
             warnings.warn(
                 f"Dropping unknown config fields for {target_cls.__name__}: {sorted(unknown)}",
                 stacklevel=2,

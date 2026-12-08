@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import torch.nn as nn
 
 from .config import DeflectConfig
+from .constants import TaskType
 from .mapping import create_tuner, register_task_model, wrapper_cls_for
 from .utils.other import modules_to_save
 from .utils.save_and_load import (
@@ -226,7 +227,7 @@ class DeflectModel(nn.Module):
         return wrapped
 
 
-@register_task_model("DETECTION")
+@register_task_model(TaskType.DETECTION)
 class DeflectModelForDetection(DeflectModel):
     """Task-typed wrapper for detection models.
 

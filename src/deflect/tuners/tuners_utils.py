@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING
 
 from torch import nn
 
+from ..constants import AUX, LAYERS
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -125,9 +127,9 @@ class BaseTuner(nn.Module, ABC):
         """
         for path, layer in self.layers.items():
             for name in layer.adapter_module_names():
-                yield f"layers.{path}.{name}", layer.get_submodule(name)
+                yield f"{LAYERS}.{path}.{name}", layer.get_submodule(name)
         for name, module in self.aux.items():
-            yield f"aux.{name}", module
+            yield f"{AUX}.{name}", module
 
     def adapter_parameters(self) -> Iterator[nn.Parameter]:
         """The adapter's parameters, each once (``shared=True`` ties modules across layers)."""

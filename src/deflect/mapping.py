@@ -5,17 +5,21 @@ Mirrors :mod:`peft.mapping`:
 * ``DEFLECT_TYPE_TO_CONFIG_MAPPING``    — analog of ``PEFT_TYPE_TO_CONFIG_MAPPING``
 * ``DEFLECT_TYPE_TO_TUNER_MAPPING``     — analog of ``PEFT_TYPE_TO_TUNER_MAPPING``
 * ``MODEL_TYPE_TO_DEFLECT_MODEL_MAPPING`` — task-typed wrapper dispatch
-* ``register_deflect_method`` decorator — extension point for new tuners
+* ``register_deflect_method`` — extension point for new tuners (called once per method)
+* ``register_task_model`` decorator — binds a task-typed wrapper to a task name
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
+
+from .config import DeflectConfig
 
 if TYPE_CHECKING:
-    import torch.nn as nn
+    from collections.abc import Callable
 
-    from .config import DeflectConfig
+    from torch import nn
+
     from .deflect_model import DeflectModel
     from .tuners.tuners_utils import BaseTuner
 
@@ -49,8 +53,6 @@ def register_task_model(task_type: str) -> Callable[[type[DeflectModel]], type[D
 
 def get_deflect_config(config_dict: dict) -> DeflectConfig:
     """Shorthand: dict → typed config. Mirrors :func:`peft.get_peft_config`."""
-    from .config import DeflectConfig
-
     return DeflectConfig.from_dict(config_dict)
 
 

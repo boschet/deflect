@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from ...config import DeflectConfig
+from ...constants import DeflectType
 
 
 @dataclass
@@ -16,7 +17,7 @@ class TransportConfig(DeflectConfig):
     pre-transform (``t_map``), and the trainable HR CLS token (``hr_cls_token``).
     """
 
-    deflect_type: str = "TRANSPORT"
+    deflect_type: str = DeflectType.TRANSPORT
 
     hidden_dim: int | None = field(
         default=None,
