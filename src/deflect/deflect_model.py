@@ -13,11 +13,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import torch.nn as nn
+from torch import nn
 
 from .config import DeflectConfig
 from .constants import TaskType
 from .mapping import create_tuner, register_task_model, wrapper_cls_for
+from .tuners.tuners_utils import TunerDict
 from .utils.other import modules_to_save
 from .utils.save_and_load import (
     get_deflect_model_state_dict,
@@ -42,7 +43,7 @@ class DeflectModel(nn.Module):
         self.base_model = model.requires_grad_(False)
         # One tuner per adapter. Registered, so each tuner's aux modules are part
         # of this module's tree (``parameters()``, ``.to()``, DDP, ``state_dict``).
-        self.tuners: nn.ModuleDict = nn.ModuleDict()
+        self.tuners = TunerDict()
         # One rule decides which tuners run (``_sync_enabled``): a tuner is enabled
         # iff its adapter is active and adapters are not disabled.
         self._active_adapters: list[str] = [adapter_name]

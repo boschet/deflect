@@ -22,8 +22,7 @@ def prepare_model_for_deflect_training(
     is used for the training loop, so this stops at parameter freezing — no HF
     Trainer hooks.
     """
-    for p in model.parameters():
-        p.requires_grad = False
+    model.requires_grad_(False)
     if use_gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
         model.gradient_checkpointing_enable()
     return model

@@ -24,7 +24,7 @@ from torch import nn
 from ..constants import AUX, LAYERS
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import ItemsView, Iterator, ValuesView
 
     from ..config import DeflectConfig
 
@@ -134,3 +134,17 @@ class BaseTuner(nn.Module, ABC):
     def adapter_parameters(self) -> Iterator[nn.Parameter]:
         """The adapter's parameters, each once (``shared=True`` ties modules across layers)."""
         return nn.ModuleList(module for _, module in self.adapter_modules()).parameters()
+
+
+class TunerDict(nn.ModuleDict):
+    """An ``nn.ModuleDict`` of tuners by adapter name, typed as such for static checkers."""
+
+    if TYPE_CHECKING:
+
+        def __getitem__(self, key: str) -> BaseTuner: ...
+
+        def pop(self, key: str) -> BaseTuner: ...
+
+        def values(self) -> ValuesView[BaseTuner]: ...
+
+        def items(self) -> ItemsView[str, BaseTuner]: ...
