@@ -19,9 +19,9 @@ if TYPE_CHECKING:
     from .deflect_model import DeflectModel
     from .tuners.tuners_utils import BaseTuner
 
-DEFLECT_TYPE_TO_CONFIG_MAPPING: dict[str, type] = {}
-DEFLECT_TYPE_TO_TUNER_MAPPING: dict[str, type] = {}
-MODEL_TYPE_TO_DEFLECT_MODEL_MAPPING: dict[str, type] = {}
+DEFLECT_TYPE_TO_CONFIG_MAPPING: dict[str, type[DeflectConfig]] = {}
+DEFLECT_TYPE_TO_TUNER_MAPPING: dict[str, type[BaseTuner]] = {}
+MODEL_TYPE_TO_DEFLECT_MODEL_MAPPING: dict[str, type[DeflectModel]] = {}
 
 
 def register_deflect_method(
@@ -54,6 +54,26 @@ def get_deflect_config(config_dict: dict) -> DeflectConfig:
     return DeflectConfig.from_dict(config_dict)
 
 
+def create_tuner(deflect_config: DeflectConfig, model: nn.Module, adapter_name: str) -> BaseTuner:
+    """Build the registered tuner for ``deflect_config.deflect_type``, injecting it into ``model``.
+
+    The single place a ``deflect_type`` is resolved to its tuner class, so every entry
+    point fails the same way on an unregistered type.
+    """
+    tuner_cls = DEFLECT_TYPE_TO_TUNER_MAPPING.get(deflect_config.deflect_type or "")
+    if tuner_cls is None:
+        msg = (
+            f"Unknown deflect_type {deflect_config.deflect_type!r}. Registered: {sorted(DEFLECT_TYPE_TO_TUNER_MAPPING)}"
+        )
+        raise ValueError(msg)
+    return tuner_cls(model, deflect_config, adapter_name)
+
+
+def wrapper_cls_for(deflect_config: DeflectConfig, default: type[DeflectModel]) -> type[DeflectModel]:
+    """The task-typed wrapper registered for ``deflect_config.task_type``, else ``default``."""
+    return MODEL_TYPE_TO_DEFLECT_MODEL_MAPPING.get(deflect_config.task_type or "", default)
+
+
 def inject_adapter_in_model(
     deflect_config: DeflectConfig,
     model: nn.Module,
@@ -64,11 +84,7 @@ def inject_adapter_in_model(
     Mirrors :func:`peft.inject_adapter_in_model`. Returns the (mutated) model.
     Useful when the caller wants full control over training-loop integration.
     """
-    if deflect_config.deflect_type not in DEFLECT_TYPE_TO_TUNER_MAPPING:
-        msg = f"Unknown deflect_type {deflect_config.deflect_type!r}"
-        raise ValueError(msg)
-    tuner_cls = DEFLECT_TYPE_TO_TUNER_MAPPING[deflect_config.deflect_type]
-    tuner_cls(model, deflect_config, adapter_name)
+    create_tuner(deflect_config, model, adapter_name)
     return model
 
 
@@ -89,5 +105,4 @@ def get_deflect_model(
         name = getattr(model, "name_or_path", None) or type(model).__name__
         deflect_config.base_model_name_or_path = name
 
-    cls = MODEL_TYPE_TO_DEFLECT_MODEL_MAPPING.get(deflect_config.task_type or "", DeflectModel)
-    return cls(model, deflect_config, adapter_name=adapter_name)
+    return wrapper_cls_for(deflect_config, DeflectModel)(model, deflect_config, adapter_name=adapter_name)

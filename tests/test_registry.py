@@ -163,3 +163,11 @@ def test_inject_adapter_in_model_unknown_type_raises(vit) -> None:
 
     with pytest.raises(ValueError, match="Unknown deflect_type"):
         inject_adapter_in_model(DeflectConfig(), vit)
+
+
+def test_unknown_deflect_type_error_lists_registered_methods(vit) -> None:
+    """Every entry point resolves the tuner through one lookup with one error message."""
+    from deflect.mapping import create_tuner
+
+    with pytest.raises(ValueError, match=r"Registered: \[.*'TRANSPORT'.*\]"):
+        create_tuner(DeflectConfig(deflect_type="NOPE"), vit, "default")

@@ -15,12 +15,7 @@ from typing import TYPE_CHECKING, Any, Iterator
 import torch.nn as nn
 
 from .config import DeflectConfig
-from .mapping import (
-    DEFLECT_TYPE_TO_CONFIG_MAPPING,
-    DEFLECT_TYPE_TO_TUNER_MAPPING,
-    MODEL_TYPE_TO_DEFLECT_MODEL_MAPPING,
-    register_task_model,
-)
+from .mapping import create_tuner, register_task_model, wrapper_cls_for
 from .utils.save_and_load import (
     get_deflect_model_state_dict,
     load_deflect_weights,
@@ -58,19 +53,12 @@ class DeflectModel(nn.Module):
     # -------------------------------------------------------------- adapters
 
     def add_adapter(self, adapter_name: str, deflect_config: DeflectConfig) -> None:
-        if deflect_config.deflect_type not in DEFLECT_TYPE_TO_TUNER_MAPPING:
-            msg = (
-                f"Unknown deflect_type {deflect_config.deflect_type!r}. "
-                f"Registered: {sorted(DEFLECT_TYPE_TO_TUNER_MAPPING)}"
-            )
-            raise ValueError(msg)
         # Re-add overwrites: PEFT tolerates this, and so do we (uninstall first).
         if adapter_name in self._tuners:
             self._tuners.pop(adapter_name).remove()
             self.peft_config.pop(adapter_name, None)
 
-        tuner_cls = DEFLECT_TYPE_TO_TUNER_MAPPING[deflect_config.deflect_type]
-        tuner = tuner_cls(self.base_model, deflect_config, adapter_name)
+        tuner = create_tuner(deflect_config, self.base_model, adapter_name)
 
         self.peft_config[adapter_name] = deflect_config
         self._tuners[adapter_name] = tuner
@@ -233,18 +221,12 @@ class DeflectModel(nn.Module):
         is_trainable: bool = False,
     ) -> DeflectModel:
         path = Path(model_id) / adapter_name
-        import json
-
-        cfg_data = json.loads((path / "deflect_config.json").read_text(encoding="utf-8"))
-        deflect_type = cfg_data["deflect_type"]
-        cfg_cls = DEFLECT_TYPE_TO_CONFIG_MAPPING[deflect_type]
-        cfg = cfg_cls.from_pretrained(path)
+        cfg = DeflectConfig.from_pretrained(path)  # dispatches on the saved deflect_type
         if not is_trainable:
             cfg.inference_mode = True
         # Dispatch to the task-typed wrapper recorded in the config (mirrors
         # peft.PeftModel.from_pretrained), falling back to the called class.
-        model_cls = MODEL_TYPE_TO_DEFLECT_MODEL_MAPPING.get(cfg.task_type or "", cls)
-        wrapped = model_cls(model, cfg, adapter_name=adapter_name)
+        wrapped = wrapper_cls_for(cfg, cls)(model, cfg, adapter_name=adapter_name)
         load_deflect_weights(wrapped, path, adapter_name)
         return wrapped
 

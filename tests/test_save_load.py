@@ -8,6 +8,7 @@ state-dict equality after a clean reload.
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 
 import pytest
@@ -367,3 +368,13 @@ def test_loading_without_modules_to_save_keys_leaves_those_modules_untouched(vit
     sd = {k: v for k, v in get_deflect_model_state_dict(model).items() if "modules_to_save" not in k}
     set_deflect_model_state_dict(model, sd)
     assert all(torch.equal(before[k], v) for k, v in vit.blocks[2].state_dict().items())
+
+
+def test_from_pretrained_unknown_deflect_type_raises_value_error(tmp_path) -> None:
+    """Regression (DF-A06): an unregistered saved type raises the registry's clear
+    ``ValueError`` instead of a bare ``KeyError`` from a direct dict lookup."""
+    sub = tmp_path / "default"
+    sub.mkdir()
+    (sub / "deflect_config.json").write_text(json.dumps({"deflect_type": "NOPE"}))
+    with pytest.raises(ValueError, match="Unknown deflect_type 'NOPE'"):
+        DeflectModel.from_pretrained(FakeViT(), tmp_path)
