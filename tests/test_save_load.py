@@ -8,6 +8,7 @@ state-dict equality after a clean reload.
 from __future__ import annotations
 
 import importlib.util
+import sys
 
 import pytest
 
@@ -345,3 +346,24 @@ def test_from_pretrained_dispatches_on_task_type(tmp_path) -> None:
     DeflectModel(base, TransportConfig(target_blocks=[0], task_type="DETECTION")).save_pretrained(tmp_path)
     reloaded = DeflectModel.from_pretrained(FakeViT(), tmp_path, adapter_name="default")
     assert isinstance(reloaded, DeflectModelForDetection)
+
+
+# ---------------------------------------------------------------------- safetensors unavailable
+
+
+def test_safe_serialization_falls_back_to_bin_without_safetensors(tmp_path, vit, monkeypatch) -> None:
+    """With safetensors not importable, ``safe_serialization=True`` writes the .bin file."""
+    monkeypatch.setitem(sys.modules, "safetensors.torch", None)
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.save_pretrained(tmp_path, safe_serialization=True)
+    assert (tmp_path / "default" / WEIGHTS_NAME).is_file()
+    assert not (tmp_path / "default" / SAFETENSORS_WEIGHTS_NAME).exists()
+
+
+def test_loading_without_modules_to_save_keys_leaves_those_modules_untouched(vit) -> None:
+    """A state dict lacking the ``modules_to_save`` section loads; the modules keep their values."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.2"]))
+    before = {k: v.clone() for k, v in vit.blocks[2].state_dict().items()}
+    sd = {k: v for k, v in get_deflect_model_state_dict(model).items() if "modules_to_save" not in k}
+    set_deflect_model_state_dict(model, sd)
+    assert all(torch.equal(before[k], v) for k, v in vit.blocks[2].state_dict().items())

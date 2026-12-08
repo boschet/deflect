@@ -396,3 +396,19 @@ def test_set_adapter_then_disable_restores_active_set(vit) -> None:
         pass
     assert model._tuners["second"].enabled is False
     assert vit.blocks[1]._enabled is False
+
+
+# ---------------------------------------------------------------------- merge_and_unload: mergeable tuners
+
+
+def test_merge_and_unload_merges_then_unloads_mergeable_adapters(vit, monkeypatch) -> None:
+    """A weight-space tuner (``mergeable=True``) is merged, then unloaded."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    tuner = model._tuners["default"]
+    merged: list[bool] = []
+    monkeypatch.setattr(type(tuner), "mergeable", True)
+    monkeypatch.setattr(tuner, "merge", lambda: merged.append(True))
+    base = model.merge_and_unload()
+    assert merged == [True]
+    assert base is vit
+    assert "Adapter" not in type(vit.blocks[0]).__name__

@@ -447,3 +447,20 @@ def test_documented_caller_loop_differs_from_disabled(vit_with_cls) -> None:
 
 # Keep explicit import alive.
 _ = TransportModel
+
+
+# ---------------------------------------------------------------------- head count resolution
+
+
+def test_num_heads_falls_back_to_model_level(vit) -> None:
+    """Without ``block.attn.num_heads`` the model-level ``num_heads`` is used."""
+    del vit.blocks[0].attn.num_heads
+    DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    assert vit.blocks[0].attn.num_heads == vit.num_heads
+
+
+def test_num_heads_missing_everywhere_raises(vit) -> None:
+    del vit.blocks[0].attn.num_heads
+    del vit.num_heads
+    with pytest.raises(AttributeError, match="attention head count"):
+        DeflectModel(vit, TransportConfig(target_blocks=[0]))

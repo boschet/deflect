@@ -386,3 +386,16 @@ def test_adapter_layer_names_declared() -> None:
     # must not be bundled into the saved adapter (see _filter_adapter_state).
     assert "attn.hr_qkv" in AdapterBlock.adapter_layer_names
     assert "attn" not in AdapterBlock.adapter_layer_names
+
+
+# ---------------------------------------------------------------------- BaseTunerLayer merge hooks
+
+
+def test_layer_merge_and_unmerge_are_noops() -> None:
+    """Activation-space layers cannot fuse into base weights: merge/unmerge change nothing."""
+    adapter = AdapterBlock(_make_block(), num_heads=2, unfreeze=[], hidden_dim=None)
+    before = {k: v.clone() for k, v in adapter.state_dict().items()}
+    adapter.merge(safe_merge=True)
+    adapter.unmerge()
+    after = adapter.state_dict()
+    assert all(torch.equal(before[k], after[k]) for k in before)
