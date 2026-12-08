@@ -284,7 +284,7 @@ def test_unfrozen_norm2_survives_save_load_round_trip(tmp_path) -> None:
     model = DeflectModel(base, cfg)
 
     # Perturb norm2 (and hr_qkv) so they differ from initialization.
-    blk = base.blocks[0]
+    blk = base.blocks[0].base_layer
     with torch.no_grad():
         blk.norm2.weight.add_(0.5)
         blk.norm2.bias.add_(0.5)
@@ -297,7 +297,7 @@ def test_unfrozen_norm2_survives_save_load_round_trip(tmp_path) -> None:
     torch.manual_seed(0)
     fresh = FakeViT()
     reloaded = DeflectModel.from_pretrained(fresh, tmp_path, adapter_name="default", is_trainable=True)
-    fresh_blk = fresh.blocks[0]
+    fresh_blk = fresh.blocks[0].base_layer
     assert torch.allclose(fresh_blk.norm2.weight, blk.norm2.weight)
     assert torch.allclose(fresh_blk.norm2.bias, blk.norm2.bias)
 

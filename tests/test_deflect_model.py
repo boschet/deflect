@@ -46,14 +46,14 @@ def test_only_hr_qkv_params_trainable(vit) -> None:
 def test_unfreeze_norm2_makes_it_trainable(vit) -> None:
     cfg = TransportConfig(target_blocks=[0], unfreeze=["norm2"])
     DeflectModel(vit, cfg)
-    blk = vit.blocks[0]
+    blk = vit.blocks[0].base_layer
     assert all(p.requires_grad for p in blk.norm2.parameters())
 
 
 def test_unfreeze_default_keeps_norm2_frozen(vit) -> None:
     cfg = TransportConfig(target_blocks=[0])  # unfreeze=[]
     DeflectModel(vit, cfg)
-    blk = vit.blocks[0]
+    blk = vit.blocks[0].base_layer
     for p in blk.norm2.parameters():
         assert not p.requires_grad
 
@@ -412,3 +412,46 @@ def test_merge_and_unload_merges_then_unloads_mergeable_adapters(vit, monkeypatc
     assert merged == [True]
     assert base is vit
     assert "Adapter" not in type(vit.blocks[0]).__name__
+
+
+# ---------------------------------------------------------------------- module tree: dtype moves and unload
+
+
+@pytest.mark.parametrize("move", ["double", "to_float64"])
+def test_unload_after_dtype_move_restores_consistent_block(vit, move) -> None:
+    """Regression: the restored block's attention kept float32 weights after
+    ``.double()`` + ``unload()`` (the original sat outside the module tree), so its
+    forward failed on mixed dtypes."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.double() if move == "double" else model.to(torch.float64)
+    base = model.unload()
+    assert {p.dtype for p in base.parameters()} == {torch.float64}
+    assert base.blocks[0](_x().double()).dtype == torch.float64
+
+
+def test_dtype_round_trip_keeps_every_module_consistent(vit_with_cls) -> None:
+    """``.double()`` then ``.float()`` reaches adapter, aux and pretrained weights alike."""
+    cfg = TransportConfig(target_blocks=[0, 1], hidden_dim=4, t_map="low_rank", t_map_dim=8)
+    model = DeflectModel(vit_with_cls, cfg)
+    model.double()
+    assert {p.dtype for p in model.parameters()} == {torch.float64}
+    tuner = model._tuners["default"]
+    lr = _x().double()
+    hr = tuner.preprocess_hr(lr, torch.randn_like(lr))
+    assert vit_with_cls.blocks[0](lr, hr).dtype == torch.float64
+    model.float()
+    assert {p.dtype for p in model.parameters()} == {torch.float32}
+
+
+def test_unload_restores_the_identical_original_blocks(vit) -> None:
+    originals = list(vit.blocks)
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0, 2]))
+    model.unload()
+    assert all(restored is original for restored, original in zip(vit.blocks, originals, strict=True))
+
+
+def test_get_base_layer_returns_the_original_block(vit) -> None:
+    """Regression: ``get_base_layer()`` returned the adapter itself."""
+    original = vit.blocks[0]
+    DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    assert vit.blocks[0].get_base_layer() is original

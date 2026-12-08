@@ -76,7 +76,7 @@ class TransportModel(BaseTuner):
                 raise RuntimeError(msg)
             self._original_blocks[layer_idx] = block
             adapter = AdapterBlock(
-                pretrained_block=block,
+                base_layer=block,
                 num_heads=self._num_heads(block, target),
                 unfreeze=self.config.unfreeze,
                 hidden_dim=self._rank_for_layer(layer_idx),

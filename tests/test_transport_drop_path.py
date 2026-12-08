@@ -52,19 +52,18 @@ BATCH, TOKENS, EMBED, HEADS = 8, 5, 16, 2
 
 
 def _adapter_with_drop_path(drop_prob: float = DROP_PROB) -> AdapterBlock:
-    """An ``AdapterBlock`` whose borrowed ``drop_path1`` actually drops samples."""
+    """An ``AdapterBlock`` whose pretrained ``drop_path1`` actually drops samples."""
     torch.manual_seed(7)
     block = _FakeBlock(EMBED, HEADS)
-    # AdapterBlock copies ``drop_path1`` out of the block in __init__, so the
-    # stochastic module must be installed on the block *before* construction.
     block.drop_path1 = _StochasticDropPath(drop_prob)
     return AdapterBlock(block, num_heads=HEADS, unfreeze=[], hidden_dim=None)
 
 
 def _inputs(adapter: AdapterBlock) -> tuple[torch.Tensor, torch.Tensor]:
     torch.manual_seed(1)
-    lr = adapter.norm1(torch.randn(BATCH, TOKENS, EMBED))
-    hr = adapter.norm1(torch.randn(BATCH, TOKENS, EMBED))
+    norm1 = adapter.base_layer.norm1
+    lr = norm1(torch.randn(BATCH, TOKENS, EMBED))
+    hr = norm1(torch.randn(BATCH, TOKENS, EMBED))
     return lr, hr
 
 
@@ -98,7 +97,8 @@ def test_forward_displacement_preserves_reference_magnitude_under_stochastic_dep
 
     # Drop-free reference magnitude: in eval the stochastic depth is a no-op.
     adapter.eval()
-    ref_norm = torch.linalg.norm(adapter.ls1(adapter.attn.forward_lr(lr)), dim=-1)
+    base = adapter.base_layer
+    ref_norm = torch.linalg.norm(base.ls1(adapter.attn.forward_lr(lr, base.attn)), dim=-1)
 
     adapter.train()
     for seed in range(20):

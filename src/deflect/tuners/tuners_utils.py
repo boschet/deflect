@@ -23,16 +23,20 @@ if TYPE_CHECKING:
 class BaseTunerLayer(nn.Module):
     """Base for adapter modules attached to a single layer / block.
 
-    Mirrors :class:`peft.tuners.tuners_utils.BaseTunerLayer`. Subclasses set
-    ``adapter_layer_names`` to the tuple of submodule attribute names that
-    constitute the adapter (vs. submodules borrowed from the base block);
-    save/load uses this to filter the state dict.
+    Mirrors :class:`peft.tuners.tuners_utils.BaseTunerLayer`: the adapted module
+    is kept as ``base_layer``. Subclasses set ``adapter_layer_names`` to the
+    submodule paths that constitute the adapter; save/load uses them to filter the
+    state dict.
     """
 
     adapter_layer_names: tuple[str, ...] = ()
 
-    def __init__(self) -> None:
+    def __init__(self, base_layer: nn.Module) -> None:
         super().__init__()
+        # The adapted module, frozen and registered so it stays in the module tree.
+        self.base_layer = base_layer.requires_grad_(False)
+        # Submodules of ``base_layer`` the adapter trains and saves alongside its own.
+        self.trainable_base_names: tuple[str, ...] = ()
         self._enabled = True
 
     def set_enabled(self, enabled: bool) -> None:
@@ -48,8 +52,8 @@ class BaseTunerLayer(nn.Module):
         return
 
     def get_base_layer(self) -> nn.Module:
-        """Return the original (pre-adaptation) module if preserved, else self."""
-        return getattr(self, "base_layer", self)
+        """Return the original (pre-adaptation) module."""
+        return self.base_layer
 
 
 class BaseTuner(ABC):

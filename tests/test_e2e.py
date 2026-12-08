@@ -36,7 +36,6 @@ _HAS_TIMM = importlib.util.find_spec("timm") is not None
 # Tolerances. fp32 reconstruction noise; the oracle/equivalence paths are tighter.
 _ORACLE_ATOL = 1e-5  # independent Eq 9/10/12 oracle vs package
 _INVARIANT_ATOL = 1e-5  # Eq 12 per-token magnitude invariant
-_BITEXACT_ATOL = 1e-6  # forward_base vs base block with fused attention disabled
 
 
 # Backbone: a real timm ViT when available, else a constructed realistic ViT.
@@ -58,8 +57,7 @@ class _DropPath(nn.Module):
 
 
 class _Attention(nn.Module):
-    """timm-style attention. ``(q*scale) @ k`` softmax form (no fused SDPA), so
-    the adapter's ``forward_base`` reconstruction is bit-for-bit identical."""
+    """timm-style attention in the ``(q*scale) @ k`` softmax form (no fused SDPA)."""
 
     def __init__(self, dim: int, num_heads: int) -> None:
         super().__init__()
@@ -334,9 +332,8 @@ def test_disable_adapter_passthrough_matches_unadapted_base() -> None:
     model = DeflectModel(backbone, TransportConfig(target_blocks=[0, 2, 5]))
     with model.disable_adapter():
         got = model(img)
-    # The adapted blocks run forward_base (a reconstruction); on a real timm
-    # backbone the un-adapted blocks use fused SDPA, so allow fp32 tolerance.
-    torch.testing.assert_close(got, expected)
+    # Disabled adapted blocks run their pretrained block, so the output is exact.
+    assert torch.equal(got, expected)
 
 
 def test_enabled_adapter_single_tensor_raises() -> None:
@@ -362,8 +359,8 @@ def test_save_load_round_trip_reproduces_trained_output(tmp_path, safe_serializa
     model = DeflectModel(backbone, cfg)
     tuner = model._tuners["default"]
 
-    # "Train" by perturbing ONLY trainable (adapter) params -- frozen base copies
-    # (lr_qkv/proj) must stay put so the fresh base reconstructs them identically.
+    # "Train" by perturbing ONLY trainable (adapter) params -- the frozen base
+    # weights must stay put so the fresh base matches them identically.
     with torch.no_grad():
         for _, p in _trainable(model):
             p.add_(0.05)
@@ -490,8 +487,8 @@ def _merge(x: torch.Tensor) -> torch.Tensor:
 
 
 def _oracle_full_rank_model():
-    """A full-rank (hidden_dim=None) adapter so lr_qkv AND hr_qkv are single
-    Linears -- lets the oracle recompute everything from raw .weight/.bias."""
+    """A full-rank (hidden_dim=None) adapter so the pretrained qkv AND hr_qkv are
+    single Linears -- lets the oracle recompute everything from raw .weight/.bias."""
     torch.manual_seed(0)
     backbone = _make_backbone()
     backbone.eval()
@@ -502,6 +499,7 @@ def _oracle_full_rank_model():
 def test_oracle_untangled_attention_eq9_eq10() -> None:
     backbone, _ = _oracle_full_rank_model()
     attn = backbone.blocks[0].attn
+    base = backbone.blocks[0].base_layer.attn  # the pretrained attention (LR qkv, proj)
     nh, hd = attn.num_heads, attn.head_dim
     scale = float(2 * hd) ** -0.5  # two-stream temperature
 
@@ -513,13 +511,13 @@ def test_oracle_untangled_attention_eq9_eq10() -> None:
         q, k, v = F.linear(x, lin.weight, lin.bias).chunk(3, dim=-1)
         return _heads(q, nh), _heads(k, nh), _heads(v, nh)
 
-    lq, lk, lv = split(attn.lr_qkv, lr)
+    lq, lk, lv = split(base.qkv, lr)
     hq, hk, hv = split(attn.hr_qkv, hr)
     # Eq. 10: summed query/key. Eq. 9: summed value.
     scores = torch.softmax(((lq + hq) @ (lk + hk).transpose(-2, -1)) * scale, dim=-1)
-    oracle = F.linear(_merge(scores @ (lv + hv)), attn.proj.weight, attn.proj.bias)
+    oracle = F.linear(_merge(scores @ (lv + hv)), base.proj.weight, base.proj.bias)
 
-    package = attn(lr, hr)
+    package = attn(lr, hr, base)
     assert torch.allclose(oracle, package, atol=_ORACLE_ATOL), (
         f"Eq 9/10 mismatch: maxerr {(oracle - package).abs().max().item():.2e}"
     )
@@ -529,6 +527,7 @@ def test_oracle_displacement_eq12() -> None:
     backbone, _ = _oracle_full_rank_model()
     blk = backbone.blocks[0]
     attn = blk.attn
+    base = blk.base_layer.attn  # the pretrained attention (LR qkv, proj)
     nh, hd = attn.num_heads, attn.head_dim
     scale = float(2 * hd) ** -0.5
 
@@ -540,18 +539,18 @@ def test_oracle_displacement_eq12() -> None:
         q, k, v = F.linear(x, lin.weight, lin.bias).chunk(3, dim=-1)
         return _heads(q, nh), _heads(k, nh), _heads(v, nh)
 
-    lq, lk, lv = split(attn.lr_qkv, lr)
+    lq, lk, lv = split(base.qkv, lr)
     hq, hk, hv = split(attn.hr_qkv, hr)
     deflected_att = F.linear(
         _merge(torch.softmax(((lq + hq) @ (lk + hk).transpose(-2, -1)) * scale, dim=-1) @ (lv + hv)),
-        attn.proj.weight,
-        attn.proj.bias,
+        base.proj.weight,
+        base.proj.bias,
     )
     # Reference: single-stream LR attention at the two-stream temperature.
     reference = F.linear(
         _merge(torch.softmax((lq @ lk.transpose(-2, -1)) * scale, dim=-1) @ lv),
-        attn.proj.weight,
-        attn.proj.bias,
+        base.proj.weight,
+        base.proj.bias,
     )
     ref_norm = torch.linalg.norm(reference, dim=-1, keepdim=True)
     # Eq. 12: keep deflected direction, restore reference magnitude (ls1/drop_path
@@ -569,13 +568,14 @@ def test_eq12_magnitude_invariant_end_to_end() -> None:
     displacement's L2 norm equals the LR-only reference displacement's norm."""
     backbone, _ = _oracle_full_rank_model()
     blk = backbone.blocks[0]
+    base = blk.base_layer
 
     torch.manual_seed(5)
-    lr = blk.norm1(torch.randn(2, 7, backbone.embed_dim))
-    hr = blk.norm1(torch.randn(2, 7, backbone.embed_dim))
+    lr = base.norm1(torch.randn(2, 7, backbone.embed_dim))
+    hr = base.norm1(torch.randn(2, 7, backbone.embed_dim))
 
     deflected = blk.forward_displacement(lr, hr)
-    reference = blk.forward_lr_displacement(lr)  # the Eq. 12 reference (ls1 . forward_lr)
+    reference = base.ls1(blk.attn.forward_lr(lr, base.attn))  # the Eq. 12 reference
     d_norm = torch.linalg.norm(deflected, dim=-1)
     r_norm = torch.linalg.norm(reference, dim=-1)
     assert torch.allclose(d_norm, r_norm, atol=_INVARIANT_ATOL), (
@@ -583,33 +583,24 @@ def test_eq12_magnitude_invariant_end_to_end() -> None:
     )
 
 
-def test_forward_base_reproduces_base_block_bit_for_bit() -> None:
-    """Activation-space analog of PEFT's merge-equivalence: the disabled path
-    (forward_base at base temperature) reconstructs the un-adapted block exactly.
-
-    Compared against the block's attention with fused SDPA disabled, the
-    reconstruction is bit-for-bit (the package recomputes the same arithmetic)."""
+def test_disabled_block_reproduces_base_block_bit_for_bit() -> None:
+    """Activation-space analog of PEFT's merge-equivalence: the disabled adapter is
+    the un-adapted block exactly -- with the backbone's own attention settings
+    (fused SDPA on timm), since the disabled path runs the pretrained block."""
     torch.manual_seed(0)
     backbone = _make_backbone()
     backbone.eval()
     reference_block = copy.deepcopy(backbone.blocks[0])
-    # Force the non-fused arithmetic the adapter reconstructs.
-    if hasattr(reference_block.attn, "fused_attn"):
-        reference_block.attn.fused_attn = False
 
     model = DeflectModel(backbone, TransportConfig(target_blocks=[0]))
     adapter = backbone.blocks[0]
     assert isinstance(adapter, AdapterBlock)
-    adapter.set_enabled(False)
 
     torch.manual_seed(6)
     x = torch.randn(2, 7, backbone.embed_dim)
-    expected = reference_block(x)
-    got = adapter.forward_base(x)
-    assert torch.allclose(got, expected, atol=_BITEXACT_ATOL), (
-        f"forward_base not bit-exact: maxerr {(got - expected).abs().max().item():.2e}"
-    )
-    _ = model
+    with model.disable_adapter():
+        got = adapter(x)
+    assert torch.equal(got, reference_block(x))
 
 
 # KNOWN GAPS -- regression-pinned discovered findings (reported, not papered).
