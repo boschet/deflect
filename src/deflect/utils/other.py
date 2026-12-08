@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
-import torch.nn as nn
+
+if TYPE_CHECKING:
+    from torch import nn
+
+    from ..config import DeflectConfig
 
 
 def prepare_model_for_deflect_training(
@@ -39,3 +45,14 @@ def cast_mixed_precision_params(model: nn.Module, dtype: torch.dtype) -> None:
             p.data = p.data.to(torch.float32)
         else:
             p.data = p.data.to(dtype)
+
+
+def modules_to_save(model: nn.Module, config: DeflectConfig) -> list[tuple[str, nn.Module]]:
+    """``(path, submodule)`` of ``model`` for each name in ``config.modules_to_save`` that exists.
+
+    The one resolver behind both marking these modules trainable and saving them
+    with the adapter (PEFT keeps the counterpart, ``set_additional_trainable_modules``,
+    in ``peft.utils.other`` too).
+    """
+    modules = dict(model.named_modules())
+    return [(name, modules[name]) for name in config.modules_to_save or [] if name in modules]

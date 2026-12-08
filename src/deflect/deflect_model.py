@@ -16,6 +16,7 @@ import torch.nn as nn
 
 from .config import DeflectConfig
 from .mapping import create_tuner, register_task_model, wrapper_cls_for
+from .utils.other import modules_to_save
 from .utils.save_and_load import (
     get_deflect_model_state_dict,
     load_deflect_weights,
@@ -43,7 +44,6 @@ class DeflectModel(nn.Module):
         self._active_adapters: list[str] = [adapter_name]
 
         self.add_adapter(adapter_name, deflect_config)
-        self._mark_modules_to_save(deflect_config)
 
     @property
     def peft_config(self) -> dict[str, DeflectConfig]:
@@ -57,6 +57,10 @@ class DeflectModel(nn.Module):
         if adapter_name in self.tuners:
             self.tuners.pop(adapter_name).remove(self.base_model)
         self.tuners[adapter_name] = create_tuner(deflect_config, self.base_model, adapter_name)
+        # Under inference_mode everything stays frozen, including modules_to_save
+        # (mirrors PEFT, where inference_mode freezes the whole adapted model).
+        for _, module in modules_to_save(self.base_model, deflect_config):
+            module.requires_grad_(not deflect_config.inference_mode)
         self._active_adapters = [adapter_name]
 
     def set_adapter(self, adapter_name: str | list[str]) -> None:
@@ -171,16 +175,6 @@ class DeflectModel(nn.Module):
         for tuner in tuners:
             yield from tuner.adapter_parameters()
 
-    def _mark_modules_to_save(self, config: DeflectConfig) -> None:
-        names = config.modules_to_save or []
-        # Under inference_mode everything stays frozen, including modules_to_save
-        # (mirrors PEFT, where inference_mode freezes the whole adapted model).
-        requires_grad = not config.inference_mode
-        for module_name, module in self.base_model.named_modules():
-            if module_name in names:
-                for p in module.parameters():
-                    p.requires_grad = requires_grad
-
     # -------------------------------------------------------------- save / load
 
     def save_pretrained(
@@ -190,13 +184,9 @@ class DeflectModel(nn.Module):
         selected_adapters: list[str] | None = None,
     ) -> None:
         # Argument order matches PEFT: (save_directory, safe_serialization, selected_adapters).
-        save_directory = Path(save_directory)
-        save_directory.mkdir(parents=True, exist_ok=True)
-        names = selected_adapters or list(self.peft_config)
-        for name in names:
-            sub = save_directory / name
-            sub.mkdir(parents=True, exist_ok=True)
-            self.peft_config[name].save_pretrained(sub)
+        for name in selected_adapters or list(self.tuners):
+            sub = Path(save_directory) / name
+            self.tuners[name].config.save_pretrained(sub)
             save_deflect_weights(
                 get_deflect_model_state_dict(self, adapter_name=name),
                 sub,

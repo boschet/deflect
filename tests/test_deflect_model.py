@@ -66,6 +66,14 @@ def test_inference_mode_freezes_adapter_params(vit) -> None:
         assert not p.requires_grad
 
 
+def test_add_adapter_applies_modules_to_save(vit) -> None:
+    """Regression (DF-A03): only the constructor applied ``modules_to_save``; a
+    later ``add_adapter`` left the named modules frozen (but still saved them)."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1], modules_to_save=["blocks.3"]))
+    assert all(p.requires_grad for p in vit.blocks[3].parameters())
+
+
 def test_modules_to_save_becomes_trainable(vit) -> None:
     """``_mark_modules_to_save`` unfreezes named base-model submodules."""
     # blocks.2 is not replaced, so it starts frozen after wrapping.

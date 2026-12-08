@@ -452,3 +452,64 @@ def test_multi_adapter_round_trip(tmp_path, safe_serialization) -> None:
             get_deflect_model_state_dict(model, adapter_name=name),
             get_deflect_model_state_dict(reloaded, adapter_name=name),
         )
+
+
+# ---------------------------------------------------------------------- tied (shared=True) weights
+
+
+@pytest.mark.parametrize("safe_serialization", [True, False])
+def test_shared_adapter_round_trips_and_stays_tied(tmp_path, safe_serialization) -> None:
+    """Regression (DF-A01): safetensors refused the tied ``hr_qkv`` tensors, so a
+    ``shared=True`` adapter could not be saved with the default format."""
+    torch.manual_seed(0)
+    model = DeflectModel(FakeViT(), TransportConfig(target_blocks=[0, 1, 2], shared=True))
+    with torch.no_grad():
+        for p in model.deflect_parameters():
+            p.add_(0.1)
+    model.save_pretrained(tmp_path, safe_serialization=safe_serialization)
+
+    torch.manual_seed(0)
+    reloaded = DeflectModel.from_pretrained(FakeViT(), tmp_path, is_trainable=True)
+    blocks = reloaded.base_model.blocks
+    assert blocks[1].attn.hr_qkv is blocks[0].attn.hr_qkv
+    assert blocks[2].attn.hr_qkv is blocks[0].attn.hr_qkv
+    assert _state_equal(get_deflect_model_state_dict(model), get_deflect_model_state_dict(reloaded))
+
+
+# ---------------------------------------------------------------------- checkpoint format
+
+
+def test_loading_a_0_1_checkpoint_fails_with_a_migration_hint(tmp_path) -> None:
+    """deflect 0.2.0 changed the adapter key layout; 0.1.x checkpoints are refused clearly."""
+    model = DeflectModel(FakeViT(), TransportConfig(target_blocks=[0], t_map="low_rank", t_map_dim=4))
+    sub = tmp_path / "default"
+    model.peft_config["default"].save_pretrained(sub)
+    hr_qkv = model.base_model.blocks[0].attn.hr_qkv
+    old_layout = {  # the 0.1.x key layout
+        "default.block_0.attn.hr_qkv.weight": hr_qkv.weight.detach().clone(),
+        "default.block_0.attn.hr_qkv.bias": hr_qkv.bias.detach().clone(),
+        "default.t_map.0.weight": torch.zeros(4, 16),
+    }
+    torch.save(old_layout, sub / WEIGHTS_NAME)
+    with pytest.raises(ValueError, match=r"deflect 0\.1\.x.*Migrating from 0\.1"):
+        DeflectModel.from_pretrained(FakeViT(), tmp_path)
+
+
+def test_modules_to_save_are_extracted_from_a_full_model_state_dict(vit) -> None:
+    """The full-state-dict path reads ``modules_to_save`` from the given dict, like adapter weights."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.2.norm1"]))
+    full = {k: v + 1.0 for k, v in model.state_dict().items()}
+    extracted = get_deflect_model_state_dict(model, state_dict=full)
+    torch.testing.assert_close(
+        extracted["default.modules_to_save.blocks.2.norm1.weight"], full["base_model.blocks.2.norm1.weight"]
+    )
+
+
+def test_missing_modules_to_save_keys_are_reported(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.2.norm1"]))
+    sd = {k: v for k, v in get_deflect_model_state_dict(model).items() if "modules_to_save" not in k}
+    result = set_deflect_model_state_dict(model, sd)
+    assert sorted(result.missing_keys) == [
+        "default.modules_to_save.blocks.2.norm1.bias",
+        "default.modules_to_save.blocks.2.norm1.weight",
+    ]
