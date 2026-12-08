@@ -8,6 +8,7 @@ Filename divergence from PEFT (deliberate, for sibling-package coexistence):
 
 from __future__ import annotations
 
+import warnings
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -41,7 +42,10 @@ class DeflectModel(nn.Module):
         # One tuner per adapter. Registered, so each tuner's aux modules are part
         # of this module's tree (``parameters()``, ``.to()``, DDP, ``state_dict``).
         self.tuners: nn.ModuleDict = nn.ModuleDict()
+        # One rule decides which tuners run (``_sync_enabled``): a tuner is enabled
+        # iff its adapter is active and adapters are not disabled.
         self._active_adapters: list[str] = [adapter_name]
+        self._disabled = False
 
         self.add_adapter(adapter_name, deflect_config)
 
@@ -53,6 +57,7 @@ class DeflectModel(nn.Module):
     # -------------------------------------------------------------- adapters
 
     def add_adapter(self, adapter_name: str, deflect_config: DeflectConfig) -> None:
+        """Inject a new adapter. As in PEFT, it does not become active: use :meth:`set_adapter`."""
         # Re-add overwrites: PEFT tolerates this, and so do we (uninstall first).
         if adapter_name in self.tuners:
             self.tuners.pop(adapter_name).remove(self.base_model)
@@ -61,7 +66,7 @@ class DeflectModel(nn.Module):
         # (mirrors PEFT, where inference_mode freezes the whole adapted model).
         for _, module in modules_to_save(self.base_model, deflect_config):
             module.requires_grad_(not deflect_config.inference_mode)
-        self._active_adapters = [adapter_name]
+        self._sync_enabled()
 
     def set_adapter(self, adapter_name: str | list[str]) -> None:
         names = [adapter_name] if isinstance(adapter_name, str) else list(adapter_name)
@@ -69,19 +74,23 @@ class DeflectModel(nn.Module):
             if name not in self.tuners:
                 msg = f"Adapter {name!r} not found. Known: {list(self.tuners)}"
                 raise ValueError(msg)
-        # set_enabled (not set_active) so each tuner's ``enabled`` flag tracks the
-        # active set. Otherwise a deactivated adapter keeps ``enabled=True`` and
-        # ``disable_adapter()`` would re-activate it on exit when restoring state.
-        for name, tuner in self.tuners.items():
-            tuner.set_enabled(name in names)
         self._active_adapters = names
+        self._sync_enabled()
 
     def delete_adapter(self, adapter_name: str) -> None:
+        """Remove an adapter. If it was the last active one, the first remaining
+        adapter (by name) becomes active, with a warning, as in PEFT."""
         self.tuners.pop(adapter_name).remove(self.base_model)
         if adapter_name in self._active_adapters:
             self._active_adapters.remove(adapter_name)
-        if not self._active_adapters and self.tuners:
-            self._active_adapters = [next(iter(self.tuners))]
+            if not self._active_adapters and self.tuners:
+                successor = sorted(self.tuners)[0]
+                warnings.warn(
+                    f"Adapter {adapter_name} was active which is now deleted. Setting active adapter to {successor}.",
+                    stacklevel=2,
+                )
+                self._active_adapters = [successor]
+        self._sync_enabled()
 
     @property
     def active_adapter(self) -> str:
@@ -93,14 +102,19 @@ class DeflectModel(nn.Module):
 
     @contextmanager
     def disable_adapter(self) -> Iterator[None]:
-        prev = {name: t.enabled for name, t in self.tuners.items()}
+        """Run the un-adapted base model inside the context (nestable)."""
+        previous, self._disabled = self._disabled, True
+        self._sync_enabled()
         try:
-            for t in self.tuners.values():
-                t.set_enabled(False)
             yield
         finally:
-            for name, was_enabled in prev.items():
-                self.tuners[name].set_enabled(was_enabled)
+            self._disabled = previous
+            self._sync_enabled()
+
+    def _sync_enabled(self) -> None:
+        """Enable exactly the tuners of active adapters, unless adapters are disabled."""
+        for name, tuner in self.tuners.items():
+            tuner.set_enabled(not self._disabled and name in self._active_adapters)
 
     # -------------------------------------------------------------- lifecycle
 

@@ -171,7 +171,7 @@ def test_load_falls_back_to_bin_when_safetensors_absent(tmp_path, vit) -> None:
 def test_get_state_dict_uses_active_adapter_by_default(vit) -> None:
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
     model.add_adapter("second", TransportConfig(target_blocks=[1]))
-    # "second" is now the active adapter.
+    model.set_adapter("second")
     sd = get_deflect_model_state_dict(model)
     assert all(k.startswith("second.") for k in sd)
 

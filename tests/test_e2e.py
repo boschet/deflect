@@ -446,7 +446,7 @@ def test_multi_adapter_add_set_delete() -> None:
     model = DeflectModel(backbone, TransportConfig(target_blocks=[0]))
     model.add_adapter("second", TransportConfig(target_blocks=[1]))
     assert set(model.peft_config) == {"default", "second"}
-    assert model.active_adapter == "second"
+    assert model.active_adapter == "default"  # PEFT: add_adapter does not activate
 
     model.set_adapter(["default", "second"])
     assert model.active_adapters == ["default", "second"]

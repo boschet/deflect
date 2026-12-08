@@ -110,11 +110,40 @@ def test_add_adapter_overwrites_on_duplicate(vit) -> None:
     assert model.peft_config["default"].target_blocks == [1]
 
 
-def test_add_adapter_switches_active_to_new(vit) -> None:
+def test_add_adapter_does_not_activate_the_new_adapter(vit) -> None:
+    """As in PEFT, ``add_adapter`` leaves the active set unchanged; the new adapter
+    is injected disabled until ``set_adapter`` activates it."""
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
     model.add_adapter("second", TransportConfig(target_blocks=[1]))
-    assert model.active_adapter == "second"
+    assert model.active_adapters == ["default"]
     assert set(model.peft_config) == {"default", "second"}
+    assert model.tuners["default"].enabled is True
+    assert model.tuners["second"].enabled is False
+
+
+def test_add_adapter_keeps_active_set_and_enabled_state_consistent(vit) -> None:
+    """Regression: after ``add_adapter`` only the new adapter was reported active
+    while the previous one stayed enabled. Behaviourally: the active adapter's
+    block demands the dual stream; the inactive one runs as the pretrained block."""
+    x = _x()
+    expected_second = vit.blocks[1](x).detach().clone()
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    assert model.active_adapters == ["default"]
+    with pytest.raises(RuntimeError, match="dual-stream"):
+        vit.blocks[0](x)
+    assert torch.equal(vit.blocks[1](x), expected_second)
+
+
+def test_enabled_tuners_are_exactly_the_active_adapters(vit) -> None:
+    names = ["default", "second", "third"]  # adapter i wraps block i
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    for i, name in enumerate(names[1:], start=1):
+        model.add_adapter(name, TransportConfig(target_blocks=[i]))
+    for active in (["second"], ["default", "third"], ["third"]):
+        model.set_adapter(active)
+        assert {n for n, t in model.tuners.items() if t.enabled} == set(active)
+        assert {i for i in range(3) if vit.blocks[i]._enabled} == {names.index(n) for n in active}
 
 
 def test_set_adapter_with_str(vit) -> None:
@@ -141,7 +170,8 @@ def test_set_adapter_unknown_raises(vit) -> None:
 def test_delete_adapter_removes_from_peft_config(vit) -> None:
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
     model.add_adapter("second", TransportConfig(target_blocks=[1]))
-    model.delete_adapter("default")
+    with pytest.warns(UserWarning, match="Setting active adapter to second"):
+        model.delete_adapter("default")
     assert "default" not in model.peft_config
     assert "default" not in model.tuners
 
@@ -149,16 +179,37 @@ def test_delete_adapter_removes_from_peft_config(vit) -> None:
 def test_delete_adapter_restores_block(vit) -> None:
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
     model.add_adapter("second", TransportConfig(target_blocks=[1]))
-    model.delete_adapter("default")
+    with pytest.warns(UserWarning, match="Setting active adapter to second"):
+        model.delete_adapter("default")
     assert "Adapter" not in type(vit.blocks[0]).__name__
     assert type(vit.blocks[1]).__name__ == "AdapterBlock"
 
 
 def test_delete_active_adapter_switches_to_remaining(vit) -> None:
+    """Deleting the last active adapter activates the first remaining one (by name)
+    and warns, as in PEFT."""
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
     model.add_adapter("second", TransportConfig(target_blocks=[1]))
-    model.delete_adapter("second")  # second was active
+    model.set_adapter("second")
+    with pytest.warns(UserWarning, match="Setting active adapter to default"):
+        model.delete_adapter("second")
     assert model.active_adapter == "default"
+    assert model.tuners["default"].enabled is True
+
+
+def test_delete_one_of_several_active_adapters_keeps_the_others(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    model.set_adapter(["default", "second"])
+    model.delete_adapter("default")
+    assert model.active_adapters == ["second"]
+
+
+def test_delete_inactive_adapter_keeps_the_active_set(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    model.delete_adapter("second")
+    assert model.active_adapters == ["default"]
 
 
 # ---------------------------------------------------------------------- disable_adapter context manager
@@ -169,6 +220,16 @@ def test_disable_adapter_context_toggles_enabled(vit) -> None:
     tuner = model.tuners["default"]
     assert tuner.enabled is True
     with model.disable_adapter():
+        assert tuner.enabled is False
+    assert tuner.enabled is True
+
+
+def test_disable_adapter_nests(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    tuner = model.tuners["default"]
+    with model.disable_adapter():
+        with model.disable_adapter():
+            assert tuner.enabled is False
         assert tuner.enabled is False
     assert tuner.enabled is True
 
