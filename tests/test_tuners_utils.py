@@ -70,3 +70,8 @@ def test_tuner_dict_is_a_module_dict(vit) -> None:
     assert isinstance(model.tuners, TunerDict)
     assert isinstance(model.tuners, torch.nn.ModuleDict)
     assert dict(model.named_children())["tuners"] is model.tuners
+
+
+def test_tuner_layer_requires_the_module_it_adapts() -> None:
+    with pytest.raises(TypeError):
+        AdapterBlock()  # type: ignore[call-arg]

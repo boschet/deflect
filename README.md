@@ -186,6 +186,19 @@ Other changes:
   `unfreeze`, and `modules_to_save`. In 0.1.x every parameter of an adapted block with
   `requires_grad=True` was saved, so a pretrained submodule unfrozen by hand (outside `unfreeze` /
   `modules_to_save`) was persisted; it no longer is.
+- `DeflectModel.peft_config` is a read-only view built from the tuners: `model.peft_config[name] = cfg` has
+  no effect and `model.peft_config = {...}` raises `AttributeError` (PEFT keeps a live dict with a setter).
+  Changing a config object in place still works. Use `add_adapter` / `delete_adapter` to change adapters.
+- `set_deflect_model_state_dict` (and so `load_deflect_weights` / `from_pretrained`) raises `ValueError`
+  for any adapter key outside the `layers` / `aux` / `modules_to_save` sections, not only for 0.1.x
+  checkpoints; in 0.1.x such keys came back in `unexpected_keys`. `missing_keys` now also lists every key
+  of a saved module that is absent from the state dict (0.1.x skipped `modules_to_save` entries with no
+  keys at all) and no longer lists frozen pretrained weights.
+- `add_adapter` applies `modules_to_save` for every adapter it adds (0.1.x only for the constructor's);
+  they become trainable when the adapter is active.
+- With the same random seed, a freshly created adapter is initialised differently from 0.1.x (0.1.x drew
+  throw-away weights for copies of the pretrained projections first).
+- `BaseTunerLayer.__init__` takes the adapted module (`base_layer`) as a required argument.
 - `deflect_parameters()` yields only the adapter's own parameters (before, it included the frozen
   pretrained weights of the adapted blocks).
 - A `modules_to_save` entry that points inside an adapted block needs the `base_layer` segment

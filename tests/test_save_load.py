@@ -517,3 +517,12 @@ def test_hand_unfrozen_pretrained_submodules_are_not_saved(vit) -> None:
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
     vit.blocks[0].base_layer.norm1.requires_grad_(True)
     assert not any("norm1" in k for k in get_deflect_model_state_dict(model))
+
+
+def test_keys_outside_the_known_sections_raise(vit) -> None:
+    """Any adapter key outside ``layers``/``aux``/``modules_to_save`` is refused (in
+    0.1.x such keys came back as ``unexpected_keys``)."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    sd = {**get_deflect_model_state_dict(model), "default.foo.bar": torch.zeros(1)}
+    with pytest.raises(ValueError, match=r"default\.foo\.bar|foo\.bar"):
+        set_deflect_model_state_dict(model, sd)

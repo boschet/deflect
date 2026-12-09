@@ -603,3 +603,18 @@ def test_unload_releases_adapter_modules(vit_with_cls) -> None:
     assert {id(p) for p in model.parameters()} == {id(p) for p in base.parameters()}
     assert model.peft_config == {}
     assert model.active_adapters == []
+
+
+# ---------------------------------------------------------------------- peft_config view
+
+
+def test_peft_config_is_a_read_only_view_of_the_tuners(vit) -> None:
+    """Item writes do not reach the tuners and assignment is refused; configs
+    themselves can still be changed in place."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.peft_config["other"] = TransportConfig()
+    assert set(model.peft_config) == {"default"}
+    with pytest.raises(AttributeError):
+        model.peft_config = {}  # type: ignore[misc]
+    model.peft_config["default"].hidden_dim = 4
+    assert model.tuners["default"].config.hidden_dim == 4
