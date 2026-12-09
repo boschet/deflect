@@ -73,22 +73,25 @@ class TransportModel(BaseTuner):
                 )
                 raise RuntimeError(msg)
 
+        # Build everything first and swap last, so that a failure leaves no adapted block behind
+        # (blocks before aux, the order in which their initial weights draw from the RNG).
+        adapters: dict[str, AdapterBlock] = {}
         for idx in indices:
             path = f"{prefix}blocks.{idx}"
             block = model.get_submodule(path)
-            adapter = AdapterBlock(
+            adapters[path] = AdapterBlock(
                 base_layer=block,
                 num_heads=self._num_heads(block, target),
                 unfreeze=self.config.unfreeze,
                 hidden_dim=self._rank_for_layer(idx),
             )
+        self._build_aux_modules(target)
+        for path, adapter in adapters.items():
             model.set_submodule(path, adapter)
-            self.layers[path] = adapter
+        self.layers.update(adapters)
 
         if self.config.shared and len(indices) > 1:
             self._share_hr_qkv()
-
-        self._build_aux_modules(target)
 
     @staticmethod
     def _num_heads(block: nn.Module, target: nn.Module) -> int:

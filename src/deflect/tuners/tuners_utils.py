@@ -118,7 +118,12 @@ class BaseTuner(nn.Module, ABC):
 
     @abstractmethod
     def _inject(self, model: nn.Module) -> None:
-        """Swap adapter layers into ``model`` (recording them in ``layers``) and build ``aux``."""
+        """Swap adapter layers into ``model`` (recording them in ``layers``) and build ``aux``.
+
+        Build everything before swapping anything in: if this raises, ``model``
+        must hold no adapter layer (the tuner is never registered, so nothing
+        would remove it).
+        """
 
     def remove(self, model: nn.Module) -> None:
         """Restore the original modules into ``model``."""

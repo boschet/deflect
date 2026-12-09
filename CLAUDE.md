@@ -81,8 +81,10 @@ can share a directory):
 2. Add `<NAME>` to `constants.DeflectType`; subclass `DeflectConfig` → `<Name>Config` with `deflect_type = DeflectType.<NAME>`.
 3. Subclass `BaseTuner` → `<Name>Model`, implement `_inject(model)`: swap `BaseTunerLayer`s in with
    `model.set_submodule`, record them in `self.layers[path]`, and put other modules in `self.aux`.
-   `remove(model)` is generic. `_inject` must validate before swapping anything: if it raises,
-   the model must be unchanged (`DeflectModel` rolls back only tuners that were constructed).
+   `remove(model)` is generic. `_inject` must build every replacement layer and aux module before
+   swapping any in, so that a raising `_inject` leaves no swapped layer behind (`DeflectModel` can
+   roll back only tuners that were constructed; it does restore `requires_grad`, which building
+   a `BaseTunerLayer` changes).
 4. In `<name>/__init__.py`: `register_deflect_method("<NAME>", <Name>Config, <Name>Model)`.
 5. Re-export from `tuners/__init__.py` and (optionally) the package root.
 </adding_a_new_method>

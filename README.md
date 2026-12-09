@@ -95,7 +95,7 @@ contract; real checkpoints still need to match that layout or be shimmed before 
 ## Tests
 
 ```bash
-pytest tests/    # 261 tests
+pytest tests/    # 265 tests
 ```
 
 Most of the suite uses synthetic ViT and detector fixtures that match the required block layout, so it

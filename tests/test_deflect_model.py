@@ -112,18 +112,56 @@ def test_modules_to_save_matching_nothing_raises(vit) -> None:
         DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.9"]))
 
 
-def test_failed_construction_leaves_the_base_model_untouched(vit) -> None:
-    before = [
-        (path, id(module), [p.requires_grad for p in module.parameters(recurse=False)])
-        for path, module in vit.named_modules()
+def _tree(module: torch.nn.Module) -> list:
+    """Module tree with each module's own ``requires_grad`` flags."""
+    return [
+        (path, id(child), [p.requires_grad for p in child.parameters(recurse=False)])
+        for path, child in module.named_modules()
     ]
+
+
+def test_failed_construction_leaves_the_base_model_untouched(vit) -> None:
+    before = _tree(vit)
     with pytest.raises(ValueError, match="modules_to_save"):
         DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.0.norm2"]))
-    after = [
-        (path, id(module), [p.requires_grad for p in module.parameters(recurse=False)])
-        for path, module in vit.named_modules()
-    ]
-    assert after == before
+    assert _tree(vit) == before
+
+
+def _drop_head_count(vit, idx: int) -> type[Exception]:
+    """Make building block ``idx``'s adapter fail (no head count anywhere)."""
+    del vit.num_heads
+    del vit.blocks[idx].attn.num_heads
+    return AttributeError
+
+
+def _drop_embed_dim(vit, idx: int) -> type[Exception]:
+    """Make building the aux modules fail (they read ``embed_dim``, the blocks do not)."""
+    del idx, vit.embed_dim
+    return AttributeError
+
+
+_INJECTION_FAILURES = [_drop_head_count, _drop_embed_dim]
+
+
+@pytest.mark.parametrize("break_backbone", _INJECTION_FAILURES)
+def test_injection_failing_in_the_constructor_leaves_the_base_model_untouched(vit, break_backbone) -> None:
+    """A tuner that fails while being built (here after block 0 was processed) must
+    not leave adapted blocks behind: nothing is swapped until everything is built."""
+    error = break_backbone(vit, 1)
+    before = _tree(vit)
+    with pytest.raises(error):
+        DeflectModel(vit, TransportConfig(target_blocks=[0, 1]))
+    assert _tree(vit) == before
+
+
+@pytest.mark.parametrize("break_backbone", _INJECTION_FAILURES)
+def test_injection_failing_in_add_adapter_leaves_the_model_untouched(vit, break_backbone) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.3"]))
+    error = break_backbone(vit, 2)
+    before = _state(model)
+    with pytest.raises(error):
+        model.add_adapter("second", TransportConfig(target_blocks=[1, 2]))
+    assert _state(model) == before
 
 
 @pytest.mark.parametrize("entry", ["blocks.1", "blocks.1.norm2"])
