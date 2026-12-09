@@ -232,7 +232,7 @@ class DeflectModel(nn.Module):
 class DeflectModelForDetection(DeflectModel):
     """Task-typed wrapper for detection models.
 
-    Forward signature is left as the base ``DeflectModel`` passthrough — detectors
-    in this codebase expose their own ``forward(images, targets)`` shape and the
-    wrapper does not need to reshape kwargs.
+    Forward signature is left as the base ``DeflectModel`` passthrough: detectors
+    typically expose their own ``forward(images, targets)`` shape, and the wrapper
+    does not need to reshape kwargs.
     """

@@ -85,6 +85,12 @@ def inject_adapter_in_model(
 
     Mirrors :func:`peft.inject_adapter_in_model`. Returns the (mutated) model.
     Useful when the caller wants full control over training-loop integration.
+
+    Only the swapped-in layers end up in ``model``. A tuner's auxiliary modules
+    and caller helpers (for TRANSPORT: ``T_map``, the HR CLS token,
+    ``preprocess_hr``, ``hr_cls_token``) live on the tuner, which this function
+    does not return; use :func:`get_deflect_model` and ``model.tuners[name]`` for
+    those.
     """
     create_tuner(deflect_config, model, adapter_name)
     return model

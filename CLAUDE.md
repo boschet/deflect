@@ -14,8 +14,8 @@ LoRA et al. — but it is a **sibling** package, not a fork or extension.
 </package_context>
 
 <design_principles>
-- **Mirror PEFT's structure**, not its HF-Transformers internals. Layout: `config.py`, `mapping.py`, `deflect_model.py`, `tuners/<method>/{config,layer,model}.py`, `utils/{save_and_load,other}.py`.
-- **Explicit block wrapping** (no forward hooks). Restore via `tuner.remove()`.
+- **Mirror PEFT's structure**, not its HF-Transformers internals. Layout: `config.py`, `constants.py`, `mapping.py`, `deflect_model.py`, `tuners/<method>/{config,layer,model}.py`, `utils/{save_and_load,other}.py`.
+- **Explicit block wrapping** (no forward hooks), PEFT's tuner-layer pattern: an adapted block keeps the pretrained block as its `base_layer`. Restore via `tuner.remove(model)`.
 - **Skip HF Trainer integration** — Lightning is the training loop. `prepare_model_for_deflect_training` only freezes + enables gradient checkpointing.
 - **Method registry**: each tuner subpackage self-registers via `register_deflect_method` on import.
 - **First method**: `TRANSPORT` = the actual DEFLECT (dual-stream cross-attention from arXiv:2503.09493).
@@ -27,8 +27,9 @@ Kept (mirror PEFT):
 - `add_adapter` / `set_adapter` / `delete_adapter` / `disable_adapter()` ctx
 - `save_pretrained` / `from_pretrained` (per-adapter dirs, safetensors)
 - `merge_and_unload` / `unload` / `merge_adapter` (no-op merge for activation-space)
-- `target_modules`, `modules_to_save`, `layers_to_transform`, `rank_pattern`, `alpha_pattern`, `inference_mode`
-- Method registry + `register_deflect_method` decorator
+- `modules_to_save`, `layers_to_transform`, `rank_pattern`, `inference_mode`
+- Reserved (accepted, not yet used by any tuner): `target_modules`, `alpha_pattern`, `layers_pattern`
+- Method registry + `register_deflect_method` (a plain call per method; `register_task_model` is the decorator)
 - `print_trainable_parameters`, `get/set_deflect_model_state_dict`, `cast_mixed_precision_params`
 
 Skipped:
@@ -39,22 +40,26 @@ Skipped:
 
 <invariants>
 - Base model is **frozen on construction** by `DeflectModel.__init__`.
-- Tuner injection is **reversible** — `tuner.remove()` restores original modules.
+- Tuner injection is **reversible** — `tuner.remove(model)` restores the identical original modules.
 - `forward(*args, **kwargs)` of `DeflectModel` is a transparent passthrough for the
   base/disabled path (under `disable_adapter()` the backbone runs un-adapted). An
   **enabled** dual-stream tuner cannot run from a single-tensor passthrough — the
   injected block raises a clear `RuntimeError`; callers must drive the dual-stream
   loop (below) or use `disable_adapter()`.
-- For dual-stream tuners (Transport): the wrapped backbone forward signature is
-  `(lr_embedding, hr_embedding, pos_embedding)` — callers must respect this.
-- **In-tree adapter constraint**: tuners MUST swap adapter modules into the base
-  model's submodule tree. `BaseTuner` is not an `nn.Module`, so adapter params held
-  *only* in `BaseTuner._injected` would not be discovered by `model.parameters()`
-  / `.to(device)` / DDP. See `tuners/tuners_utils.py` module docstring.
+- For dual-stream tuners (Transport): an enabled `AdapterBlock` is called as
+  `block(lr_embedding, hr_embedding)`; the caller adds positional embeddings
+  before the block loop.
+- **Module-tree contract**: everything an adapter creates is reachable through
+  `nn.Module` traversal. Layers are swapped into the base model and keep the
+  original as `base_layer`; `BaseTuner` is an `nn.Module` that owns the aux
+  modules and is registered in `DeflectModel.tuners`. See the
+  `tuners/tuners_utils.py` module docstring.
+- One rule decides which tuners run: enabled iff active and not inside
+  `disable_adapter()`. `add_adapter` does not activate (PEFT semantics).
 - For Transport: callers must invoke `tuner.preprocess_hr(lr, hr)` (T_map + HR-to-LR
-  norm matching) and prepend the `tuner.hr_cls_token()` parameter before driving
-  the dual-stream block loop (the canonical caller pattern is documented in
-  `tuners/transport/model.py`).
+  norm matching, `tuner = model.tuners[name]`) and prepend the `tuner.hr_cls_token()`
+  parameter before driving the dual-stream block loop (the canonical caller pattern
+  is documented in `tuners/transport/model.py`).
 </invariants>
 
 <filename_divergences>
@@ -67,8 +72,10 @@ can share a directory):
 
 <adding_a_new_method>
 1. Create `src/deflect/tuners/<name>/{__init__.py,config.py,layer.py,model.py}`.
-2. Subclass `DeflectConfig` → `<Name>Config` with `deflect_type = "<NAME>"`.
-3. Subclass `BaseTuner` → `<Name>Model`, implement `_inject` and `remove`.
+2. Add `<NAME>` to `constants.DeflectType`; subclass `DeflectConfig` → `<Name>Config` with `deflect_type = DeflectType.<NAME>`.
+3. Subclass `BaseTuner` → `<Name>Model`, implement `_inject(model)`: swap `BaseTunerLayer`s in with
+   `model.set_submodule`, record them in `self.layers[path]`, and put other modules in `self.aux`.
+   `remove(model)` is generic.
 4. In `<name>/__init__.py`: `register_deflect_method("<NAME>", <Name>Config, <Name>Model)`.
 5. Re-export from `tuners/__init__.py` and (optionally) the package root.
 </adding_a_new_method>
