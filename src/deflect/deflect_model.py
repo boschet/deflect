@@ -129,17 +129,19 @@ class DeflectModel(nn.Module):
         """PEFT's rule: active adapters (and their ``modules_to_save``) are trainable
         unless ``inference_mode``; inactive adapters are frozen."""
         trainable = not inference_mode
-        for name, tuner in self.tuners.items():
-            for p in tuner.adapter_parameters():
-                p.requires_grad_(trainable and name in self._active_adapters)
-        # modules_to_save are base modules that adapters may share: freeze all, then
-        # re-enable those of the active adapters.
+        # modules_to_save are base modules that adapters may share (PEFT keeps a copy
+        # per adapter instead): freeze all, then re-enable those of the active adapters.
         for tuner in self.tuners.values():
             for _, module in modules_to_save(self.base_model, tuner.config):
                 module.requires_grad_(False)
         for name in self._active_adapters:
             for _, module in modules_to_save(self.base_model, self.tuners[name].config):
                 module.requires_grad_(trainable)
+        # Each adapter's own parameters follow only its own state, set last so that a
+        # modules_to_save entry covering another adapter's block cannot override it.
+        for name, tuner in self.tuners.items():
+            for p in tuner.adapter_parameters():
+                p.requires_grad_(trainable and name in self._active_adapters)
 
     def _unresolved_modules_to_save(self) -> set[tuple[str, str]]:
         """``(adapter, path)`` for each ``modules_to_save`` entry that names no submodule."""

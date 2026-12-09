@@ -212,6 +212,23 @@ def test_set_adapter_inference_mode_freezes_the_active_adapters(vit) -> None:
     assert model.active_adapters == ["default"]
 
 
+def test_inactive_adapters_modules_to_save_cannot_freeze_an_active_adapter(vit) -> None:
+    """``modules_to_save`` are shared base modules (PEFT keeps per-adapter copies, so
+    one adapter's state never touches another's weights). An inactive adapter whose
+    ``modules_to_save`` covers an active adapter's block must not freeze that adapter."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1], modules_to_save=["blocks.0"]))
+    assert _trainable(model.deflect_parameters("default")) == {True}
+    assert _trainable(model.deflect_parameters("second")) == {False}
+
+
+def test_active_adapters_modules_to_save_cannot_unfreeze_an_inactive_adapter(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.1"]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))  # "blocks.1" now names the adapted block
+    assert _trainable(model.deflect_parameters("second")) == {False}
+    assert _trainable(vit.blocks[1].base_layer.parameters()) == {True}
+
+
 def test_failed_re_add_leaves_the_existing_adapter_intact(vit) -> None:
     """Re-adding an existing name with an unregistered type fails before anything
     is removed: the old adapter keeps its tuner, its blocks and its active state."""
