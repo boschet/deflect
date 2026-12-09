@@ -176,6 +176,8 @@ Other changes:
   `AdapterBlock.base_layer`.
 - `deflect_parameters()` yields only the adapter's own parameters (before, it included the frozen
   pretrained weights of the adapted blocks).
+- A `modules_to_save` entry that points inside an adapted block needs the `base_layer` segment
+  (`blocks.0.base_layer.norm2`, not `blocks.0.norm2`); paths outside adapted blocks are unchanged.
 
 ## Method attribution
 
