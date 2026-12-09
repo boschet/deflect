@@ -146,7 +146,10 @@ class TransportModel(BaseTuner):
         the per-block deflection (Eq. 12) assumes both streams enter at a
         comparable scale.
         """
-        hr = self.aux["t_map"](hr_embedding)
+        t_map = self.aux["t_map"]
+        # Adapter input in the adapter's dtype, output back in the stream's (as PEFT's layers).
+        weight = next(t_map.parameters(), hr_embedding)
+        hr = t_map(hr_embedding.to(weight.dtype)).to(hr_embedding.dtype)
         if torch.isnan(hr).any():
             msg = "NaN in HR embedding after T_map."
             raise ValueError(msg)

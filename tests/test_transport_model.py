@@ -423,3 +423,31 @@ def test_adapter_weights_keep_float64() -> None:
     model = DeflectModel(vit, TransportConfig(target_blocks=[0], t_map="low_rank", t_map_dim=8))
     owned = [*vit.blocks[0].attn.parameters(), *model.tuners["default"].aux.parameters()]
     assert {p.dtype for p in owned} == {torch.float64}
+
+
+@pytest.mark.parametrize("hr_cls_token", [True, False])
+@pytest.mark.parametrize("autocast", [False, True])
+@pytest.mark.parametrize("half", [torch.float16, torch.bfloat16])
+def test_half_precision_backbone_runs_the_dual_stream_loop(half, autocast, hr_cls_token) -> None:
+    """With float32 adapter weights in a half-precision backbone the forward stays
+    dtype-consistent, as PEFT's layers do (adapter input cast to the adapter dtype,
+    adapter output cast back to the base dtype): the loop runs eagerly and under
+    CPU autocast, returns the backbone dtype, and trains the float32 adapter."""
+    torch.manual_seed(0)
+    vit = FakeViTWithCls().to(half)
+    cfg = TransportConfig(target_blocks=[0, 1], hidden_dim=4, t_map="low_rank", t_map_dim=8, hr_cls_token=hr_cls_token)
+    model = DeflectModel(vit, cfg)
+    tuner = model.tuners["default"]
+    lr, hr, pos = (
+        torch.randn(2, 5, 16, dtype=half),
+        torch.randn(2, 5, 16, dtype=half),
+        torch.randn(1, 6, 16, dtype=half),
+    )
+    with torch.autocast("cpu", dtype=half, enabled=autocast):
+        out = drive_blocks(vit, *assemble_streams(vit, tuner, lr, hr, pos))
+    assert out.dtype == half
+    assert torch.isfinite(out).all()
+    out.float().sum().backward()
+    adapter_params = list(model.deflect_parameters())
+    assert {p.dtype for p in adapter_params} == {torch.float32}
+    assert all(p.grad is not None for p in adapter_params)

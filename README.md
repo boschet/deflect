@@ -181,7 +181,9 @@ Other changes:
 - Adapter weights (`hr_qkv`, `T_map`, the HR CLS token) are created on the backbone's device and in its
   dtype, except that float16/bfloat16 backbones get float32 adapter weights (PEFT's default
   `autocast_adapter_dtype=True`). 0.1.x created them in float32 on the default device; a float64 backbone
-  now gets float64 adapters.
+  now gets float64 adapters. As in PEFT's layers, the adapter's input is cast to the adapter's dtype and
+  its output back to the backbone's, so a half-precision backbone runs the dual-stream loop eagerly and
+  under autocast.
 - What an adapter saves comes from its config: its own modules, the pretrained submodules named in
   `unfreeze`, and `modules_to_save`. In 0.1.x every parameter of an adapted block with
   `requires_grad=True` was saved, so a pretrained submodule unfrozen by hand (outside `unfreeze` /

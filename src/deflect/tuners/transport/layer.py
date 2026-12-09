@@ -99,7 +99,10 @@ class UntangledAttention(nn.Module):
 
     def forward(self, lr_embedding: torch.Tensor, hr_embedding: torch.Tensor, base_attn: nn.Module) -> torch.Tensor:
         lr_q, lr_k, lr_v = self._project(base_attn.qkv, lr_embedding)
-        hr_q, hr_k, hr_v = self._project(self.hr_qkv, hr_embedding)
+        # As PEFT's layers do: the adapter's input is cast to the adapter's dtype and
+        # its output back to the base's (adapter weights are float32 in a half model).
+        adapter_dtype = next(self.hr_qkv.parameters()).dtype
+        hr_q, hr_k, hr_v = (t.to(lr_q.dtype) for t in self._project(self.hr_qkv, hr_embedding.to(adapter_dtype)))
         # Eq. 10: score from the summed query/key of both streams.
         # Eq. 9: attend over the summed value of both streams.
         return self._attend(base_attn, lr_q + hr_q, lr_k + hr_k, lr_v + hr_v)
@@ -161,5 +164,8 @@ class AdapterBlock(BaseTunerLayer):
                 "DeflectModel.disable_adapter() to run the unmodified base model."
             )
             raise RuntimeError(msg)
+        # The HR stream enters the pretrained block in the LR stream's dtype (a float32
+        # HR CLS token prepended by the caller promotes it).
+        hr_embedding = hr_embedding.to(lr_embedding.dtype)
         x = lr_embedding + self.forward_displacement(base.norm1(lr_embedding), base.norm1(hr_embedding))
         return x + base.drop_path2(base.ls2(base.mlp(base.norm2(x))))
