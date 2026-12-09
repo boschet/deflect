@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from helpers import assemble_streams, drive_blocks
+from helpers import FakeViTWithCls, assemble_streams, drive_blocks
 from torch import nn
 
 from deflect import DeflectModel, TransportConfig
@@ -399,3 +399,27 @@ def test_num_heads_missing_everywhere_raises(vit) -> None:
     del vit.num_heads
     with pytest.raises(AttributeError, match="attention head count"):
         DeflectModel(vit, TransportConfig(target_blocks=[0]))
+
+
+# ---------------------------------------------------------------------- adapter dtype
+
+
+@pytest.mark.parametrize("half", [torch.float16, torch.bfloat16])
+def test_adapter_weights_are_upcast_to_fp32_on_half_precision_backbones(half) -> None:
+    """As PEFT's default ``autocast_adapter_dtype=True``: adapter-owned weights of a
+    float16/bfloat16 backbone are created in float32; the backbone keeps its dtype."""
+    vit = FakeViTWithCls().to(half)
+    cfg = TransportConfig(target_blocks=[0, 1], hidden_dim=4, unfreeze=["norm2"], t_map="low_rank", t_map_dim=8)
+    model = DeflectModel(vit, cfg)
+    tuner = model.tuners["default"]
+    owned = [*vit.blocks[0].attn.parameters(), *vit.blocks[1].attn.parameters(), *tuner.aux.parameters()]
+    assert {p.dtype for p in owned} == {torch.float32}
+    assert {p.dtype for p in vit.blocks[0].base_layer.parameters()} == {half}  # incl. unfrozen norm2
+
+
+def test_adapter_weights_keep_float64() -> None:
+    """Only half-precision dtypes are upcast (as in PEFT); a float64 backbone gets float64 adapters."""
+    vit = FakeViTWithCls().double()
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0], t_map="low_rank", t_map_dim=8))
+    owned = [*vit.blocks[0].attn.parameters(), *model.tuners["default"].aux.parameters()]
+    assert {p.dtype for p in owned} == {torch.float64}

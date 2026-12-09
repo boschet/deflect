@@ -29,12 +29,12 @@ See arXiv:2503.09493 for the method; the PEFT-shaped lifecycle (config / wrapper
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
 
-from ..tuners_utils import BaseTuner
+from ..tuners_utils import BaseTuner, adapter_factory_kwargs
 from .layer import AdapterBlock
 
 if TYPE_CHECKING:
@@ -111,9 +111,9 @@ class TransportModel(BaseTuner):
     def _build_aux_modules(self, target: nn.Module) -> None:
         """Build the HR pre-transform (``T_map``) and the optional HR CLS token."""
         embed_dim = target.embed_dim
-        # Created on the backbone's device and dtype, like the HR projection.
+        # Created like the HR projection: backbone device, half precision upcast to float32.
         reference = next(target.parameters(), None)
-        factory: dict[str, Any] = {} if reference is None else {"device": reference.device, "dtype": reference.dtype}
+        factory = {} if reference is None else adapter_factory_kwargs(reference)
 
         if self.config.t_map == "low_rank":
             d = self.config.t_map_dim
@@ -133,7 +133,8 @@ class TransportModel(BaseTuner):
         self.aux["t_map"] = t_map
 
         if self.config.hr_cls_token and getattr(target, "cls_token", None) is not None:
-            self.aux["hr_cls"] = nn.ParameterDict({"hr_cls_token": nn.Parameter(target.cls_token.detach().clone())})
+            hr_cls = target.cls_token.detach().to(**adapter_factory_kwargs(target.cls_token), copy=True)
+            self.aux["hr_cls"] = nn.ParameterDict({"hr_cls_token": nn.Parameter(hr_cls)})
 
     # ------------------------------------------------------------------ helpers exposed to caller
 

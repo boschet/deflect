@@ -17,8 +17,9 @@ index; the layers themselves live in the base model's tree.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+import torch
 from torch import nn
 
 from ..constants import AUX, LAYERS
@@ -27,6 +28,20 @@ if TYPE_CHECKING:
     from collections.abc import ItemsView, Iterator, ValuesView
 
     from ..config import DeflectConfig
+
+
+# Adapter weights are not created in these dtypes but upcast to float32, as PEFT
+# does by default (``autocast_adapter_dtype=True``, ``peft.tuners.tuners_utils.cast_adapter_dtype``).
+_UPCAST_DTYPES = frozenset({torch.float16, torch.bfloat16})
+
+
+def adapter_factory_kwargs(reference: torch.Tensor) -> dict[str, Any]:
+    """``device``/``dtype`` for adapter-owned weights built next to ``reference`` (a base weight).
+
+    The base's device; its dtype, except that float16/bfloat16 become float32.
+    """
+    dtype = torch.float32 if reference.dtype in _UPCAST_DTYPES else reference.dtype
+    return {"device": reference.device, "dtype": dtype}
 
 
 class BaseTunerLayer(nn.Module):

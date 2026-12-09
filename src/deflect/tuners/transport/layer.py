@@ -26,13 +26,11 @@ itself, and removing the adapter hands back the identical original module.
 
 from __future__ import annotations
 
-from typing import Any
-
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from ..tuners_utils import BaseTunerLayer
+from ..tuners_utils import BaseTunerLayer, adapter_factory_kwargs
 
 
 class UntangledAttention(nn.Module):
@@ -42,7 +40,8 @@ class UntangledAttention(nn.Module):
     projection are those of the pretrained attention module passed to each call,
     so no pretrained weight is copied. ``hr_qkv`` is a single ``Linear`` at full
     rank, or a two-layer bottleneck ``Sequential`` when ``hidden_dim`` is given;
-    it is created on the pretrained weights' device and dtype.
+    it is created on the pretrained weights' device and dtype (half precision
+    upcast to float32, see ``adapter_factory_kwargs``).
     """
 
     def __init__(self, base_attn: nn.Module, num_heads: int, hidden_dim: int | None) -> None:
@@ -57,7 +56,7 @@ class UntangledAttention(nn.Module):
         self.scale = float(2 * self.head_dim) ** -0.5
 
         bias = base_attn.qkv.bias is not None
-        factory: dict[str, Any] = {"device": weight.device, "dtype": weight.dtype}
+        factory = adapter_factory_kwargs(weight)
         if hidden_dim is None:
             self.hr_qkv: nn.Module = nn.Linear(embed_dim, embed_dim * 3, bias=bias, **factory)
         else:

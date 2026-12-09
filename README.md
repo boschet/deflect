@@ -178,6 +178,10 @@ Other changes:
   `AdapterBlock.forward_base`, `forward_lr_displacement` and `UntangledAttention.forward_base` are removed
   (the disabled path runs `base_layer`). The pretrained submodules are reached through
   `AdapterBlock.base_layer`.
+- Adapter weights (`hr_qkv`, `T_map`, the HR CLS token) are created on the backbone's device and in its
+  dtype, except that float16/bfloat16 backbones get float32 adapter weights (PEFT's default
+  `autocast_adapter_dtype=True`). 0.1.x created them in float32 on the default device; a float64 backbone
+  now gets float64 adapters.
 - `deflect_parameters()` yields only the adapter's own parameters (before, it included the frozen
   pretrained weights of the adapted blocks).
 - A `modules_to_save` entry that points inside an adapted block needs the `base_layer` segment
