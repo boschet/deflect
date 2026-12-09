@@ -76,33 +76,105 @@ def test_add_adapter_applies_modules_to_save(vit) -> None:
     assert all(p.requires_grad for p in vit.blocks[3].parameters())
 
 
-def test_modules_to_save_into_an_adapted_block_warns(vit) -> None:
-    """A name that points into a block adapted by the same adapter no longer
-    resolves (its submodules moved under ``base_layer``); it is not silently skipped."""
-    with pytest.warns(
-        UserWarning, match=r"'blocks\.0\.norm2'.*adapted block 'blocks\.0'.*'blocks\.0\.base_layer\.norm2'"
+def _state(model: DeflectModel) -> tuple:
+    """Everything ``add_adapter`` may touch: module tree, ``requires_grad``, tuners, activation."""
+    return (
+        [(path, id(module)) for path, module in model.named_modules()],
+        {name: p.requires_grad for name, p in model.named_parameters()},
+        {name: (tuner.enabled, dict(tuner.layers)) for name, tuner in model.tuners.items()},
+        model.active_adapters,
+    )
+
+
+@pytest.mark.parametrize(
+    ("entry", "reason"),
+    [
+        ("blocks.0", "names the adapted block 'blocks.0'"),
+        ("blocks.0.norm2", "lies inside the adapted block 'blocks.0'"),
+        ("blocks.0.base_layer.norm2", "lies inside the adapted block 'blocks.0'"),
+        ("blocks", "contains the adapted block 'blocks.0'"),
+    ],
+)
+def test_modules_to_save_overlapping_an_adapted_block_raises(vit, entry, reason) -> None:
+    """An adapted block is trained and saved by its adapter; a ``modules_to_save`` entry
+    overlapping it (in either direction) would train or save it a second way."""
+    match = (
+        rf"modules_to_save entry {re.escape(repr(entry))} of adapter 'default' {re.escape(reason)} of adapter 'default'"
+    )
+    with pytest.raises(ValueError, match=match):
+        DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=[entry]))
+
+
+def test_modules_to_save_matching_nothing_raises(vit) -> None:
+    with pytest.raises(
+        ValueError, match=r"modules_to_save entry 'blocks\.9' of adapter 'default' not found in the base"
     ):
-        DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.0.norm2"]))
-
-
-def test_modules_to_save_matching_nothing_warns(vit) -> None:
-    with pytest.warns(UserWarning, match=r"'blocks\.9' of adapter 'default' matches no submodule"):
         DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.9"]))
 
 
-def test_adapting_a_block_another_adapter_saves_warns(vit) -> None:
-    """Adding an adapter over a block named in an earlier adapter's ``modules_to_save``
-    makes that name stop resolving; the earlier adapter is named in the warning."""
-    model = DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.1.norm2"]))
-    with pytest.warns(UserWarning, match=r"'blocks\.1\.norm2' of adapter 'default'.*adapted block 'blocks\.1'"):
+def test_failed_construction_leaves_the_base_model_untouched(vit) -> None:
+    before = [
+        (path, id(module), [p.requires_grad for p in module.parameters(recurse=False)])
+        for path, module in vit.named_modules()
+    ]
+    with pytest.raises(ValueError, match="modules_to_save"):
+        DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.0.norm2"]))
+    after = [
+        (path, id(module), [p.requires_grad for p in module.parameters(recurse=False)])
+        for path, module in vit.named_modules()
+    ]
+    assert after == before
+
+
+@pytest.mark.parametrize("entry", ["blocks.1", "blocks.1.norm2"])
+def test_adapting_a_block_another_adapter_saves_raises(vit, entry) -> None:
+    """``add_adapter`` checks the existing adapters' entries too: adapting a block that an
+    earlier (active, so trainable) adapter's ``modules_to_save`` covers is refused, atomically."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=[entry]))
+    before = _state(model)
+    match = rf"{re.escape(repr(entry))} of adapter 'default' .*adapted block 'blocks\.1' of adapter 'second'"
+    with pytest.raises(ValueError, match=match):
         model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    assert _state(model) == before
 
 
-def test_resolving_modules_to_save_do_not_warn(vit) -> None:
+@pytest.mark.parametrize("entry", ["blocks.1.norm2", "blocks.0"])
+def test_added_adapters_modules_to_save_overlapping_an_adapted_block_raises(vit, entry) -> None:
+    """The new adapter's entries are checked against its own blocks and every other adapter's."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    before = _state(model)
+    with pytest.raises(ValueError, match=rf"{re.escape(repr(entry))} of adapter 'second'"):
+        model.add_adapter("second", TransportConfig(target_blocks=[1], modules_to_save=[entry]))
+    assert _state(model) == before
+
+
+def test_failed_re_add_restores_the_replaced_adapter(vit) -> None:
+    """Re-adding a name removes the old adapter first; if the new one is refused, the old
+    one is back in place (same tuner, same blocks, same position among the tuners)."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    before = _state(model)
+    with pytest.raises(ValueError, match=r"'blocks\.2' of adapter 'default' names the adapted block"):
+        model.add_adapter("default", TransportConfig(target_blocks=[2], modules_to_save=["blocks.2"]))
+    assert _state(model) == before
+
+
+def test_re_add_overlapping_another_adapter_restores_the_replaced_adapter(vit) -> None:
+    """The same holds when injecting the new adapter itself fails."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    before = _state(model)
+    with pytest.raises(RuntimeError, match="already wrapped"):
+        model.add_adapter("default", TransportConfig(target_blocks=[1]))
+    assert _state(model) == before
+
+
+def test_modules_to_save_disjoint_from_adapted_blocks_are_accepted(vit) -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        model = DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.0.base_layer.norm2"]))
+        model = DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.3.norm1"]))
         model.add_adapter("second", TransportConfig(target_blocks=[1], modules_to_save=["blocks.2"]))
+    assert _trainable(vit.blocks[3].norm1.parameters()) == {True}
 
 
 def test_modules_to_save_becomes_trainable(vit) -> None:
@@ -210,23 +282,6 @@ def test_set_adapter_inference_mode_freezes_the_active_adapters(vit) -> None:
     assert _trainable(model.deflect_parameters()) == {False}
     assert _trainable(vit.blocks[2].parameters()) == {False}
     assert model.active_adapters == ["default"]
-
-
-def test_inactive_adapters_modules_to_save_cannot_freeze_an_active_adapter(vit) -> None:
-    """``modules_to_save`` are shared base modules (PEFT keeps per-adapter copies, so
-    one adapter's state never touches another's weights). An inactive adapter whose
-    ``modules_to_save`` covers an active adapter's block must not freeze that adapter."""
-    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
-    model.add_adapter("second", TransportConfig(target_blocks=[1], modules_to_save=["blocks.0"]))
-    assert _trainable(model.deflect_parameters("default")) == {True}
-    assert _trainable(model.deflect_parameters("second")) == {False}
-
-
-def test_active_adapters_modules_to_save_cannot_unfreeze_an_inactive_adapter(vit) -> None:
-    model = DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.1"]))
-    model.add_adapter("second", TransportConfig(target_blocks=[1]))  # "blocks.1" now names the adapted block
-    assert _trainable(model.deflect_parameters("second")) == {False}
-    assert _trainable(vit.blocks[1].base_layer.parameters()) == {True}
 
 
 def test_failed_re_add_leaves_the_existing_adapter_intact(vit) -> None:

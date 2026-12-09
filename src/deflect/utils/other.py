@@ -47,11 +47,11 @@ def cast_mixed_precision_params(model: nn.Module, dtype: torch.dtype) -> None:
 
 
 def modules_to_save(model: nn.Module, config: DeflectConfig) -> list[tuple[str, nn.Module]]:
-    """``(path, submodule)`` of ``model`` for each name in ``config.modules_to_save`` that exists.
+    """``(path, submodule)`` of ``model`` for each name in ``config.modules_to_save``.
 
     The one resolver behind both marking these modules trainable and saving them
     with the adapter (PEFT keeps the counterpart, ``set_additional_trainable_modules``,
-    in ``peft.utils.other`` too).
+    in ``peft.utils.other`` too). ``DeflectModel.add_adapter`` refuses names that
+    resolve to nothing, so a missing name here is a bug and raises.
     """
-    modules = dict(model.named_modules())
-    return [(name, modules[name]) for name in config.modules_to_save or [] if name in modules]
+    return [(name, model.get_submodule(name)) for name in config.modules_to_save or []]

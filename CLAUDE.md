@@ -54,6 +54,11 @@ Skipped:
   original as `base_layer`; `BaseTuner` is an `nn.Module` that owns the aux
   modules and is registered in `DeflectModel.tuners`. See the
   `tuners/tuners_utils.py` module docstring.
+- `modules_to_save` entries must name existing submodules disjoint from every
+  adapted block (not the block, nothing inside it, nothing containing it), for
+  every adapter. `add_adapter` checks this after injecting and raises
+  `ValueError`; a failed `add_adapter` (or constructor) restores the module
+  tree, the tuners and `requires_grad` exactly.
 - One rule decides which tuners run: enabled iff active and not inside
   `disable_adapter()`. As in PEFT, `add_adapter` does not activate, and
   trainability follows activation (`set_adapter(..., inference_mode=False)`).
@@ -76,7 +81,8 @@ can share a directory):
 2. Add `<NAME>` to `constants.DeflectType`; subclass `DeflectConfig` → `<Name>Config` with `deflect_type = DeflectType.<NAME>`.
 3. Subclass `BaseTuner` → `<Name>Model`, implement `_inject(model)`: swap `BaseTunerLayer`s in with
    `model.set_submodule`, record them in `self.layers[path]`, and put other modules in `self.aux`.
-   `remove(model)` is generic.
+   `remove(model)` is generic. `_inject` must validate before swapping anything: if it raises,
+   the model must be unchanged (`DeflectModel` rolls back only tuners that were constructed).
 4. In `<name>/__init__.py`: `register_deflect_method("<NAME>", <Name>Config, <Name>Model)`.
 5. Re-export from `tuners/__init__.py` and (optionally) the package root.
 </adding_a_new_method>

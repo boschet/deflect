@@ -30,6 +30,17 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 
+def _overlap(path: str, block: str) -> str:
+    """How module ``path`` overlaps module ``block`` (``""`` if disjoint)."""
+    if path == block:
+        return "names"
+    if path.startswith(f"{block}."):
+        return "lies inside"
+    if path == "" or block.startswith(f"{path}."):
+        return "contains"
+    return ""
+
+
 class DeflectModel(nn.Module):
     """Wrapper that holds a frozen base model + named DEFLECT adapters."""
 
@@ -40,7 +51,7 @@ class DeflectModel(nn.Module):
         adapter_name: str = "default",
     ) -> None:
         super().__init__()
-        self.base_model = model.requires_grad_(False)
+        self.base_model = model
         # One tuner per adapter. Registered, so each tuner's aux modules are part
         # of this module's tree (``parameters()``, ``.to()``, DDP, ``state_dict``).
         self.tuners = TunerDict()
@@ -49,7 +60,9 @@ class DeflectModel(nn.Module):
         self._active_adapters: list[str] = [adapter_name]
         self._disabled = False
 
-        self.add_adapter(adapter_name, deflect_config)
+        with self._restored_on_error():  # a refused config leaves ``model`` unfrozen
+            model.requires_grad_(False)
+            self.add_adapter(adapter_name, deflect_config)
 
     @property
     def peft_config(self) -> dict[str, DeflectConfig]:
@@ -63,15 +76,18 @@ class DeflectModel(nn.Module):
 
         Like PEFT's ``inject_adapter``, the active adapters' trainability is then
         re-applied with the new config's ``inference_mode``.
+
+        Raises ``ValueError`` if, once the adapter is injected, any adapter's
+        ``modules_to_save`` entry overlaps an adapted block or names no submodule
+        (see :meth:`_check_modules_to_save`); the model is then left as it was.
         """
-        tuner_cls = tuner_cls_for(deflect_config)  # validate before touching an existing adapter
-        unresolved_before = {entry for entry in self._unresolved_modules_to_save() if entry[0] != adapter_name}
-        # Re-add overwrites: PEFT tolerates this, and so do we (uninstall first).
-        if adapter_name in self.tuners:
-            self.tuners.pop(adapter_name).remove(self.base_model)
-        self.tuners[adapter_name] = tuner_cls(self.base_model, deflect_config, adapter_name)
-        for name, path in sorted(self._unresolved_modules_to_save() - unresolved_before):
-            warnings.warn(self._unresolved_message(name, path), stacklevel=2)
+        tuner_cls = tuner_cls_for(deflect_config)
+        with self._restored_on_error():
+            # Re-add overwrites: PEFT tolerates this, and so do we (uninstall first).
+            if adapter_name in self.tuners:
+                self.tuners.pop(adapter_name).remove(self.base_model)
+            self.tuners[adapter_name] = tuner_cls(self.base_model, deflect_config, adapter_name)
+            self._check_modules_to_save()
         self._sync_enabled()
         self._set_trainable(inference_mode=deflect_config.inference_mode)
 
@@ -137,35 +153,67 @@ class DeflectModel(nn.Module):
         for name in self._active_adapters:
             for _, module in modules_to_save(self.base_model, self.tuners[name].config):
                 module.requires_grad_(trainable)
-        # Each adapter's own parameters follow only its own state, set last so that a
-        # modules_to_save entry covering another adapter's block cannot override it.
+        # Each adapter's own parameters follow only its own state.
         for name, tuner in self.tuners.items():
             for p in tuner.adapter_parameters():
                 p.requires_grad_(trainable and name in self._active_adapters)
 
-    def _unresolved_modules_to_save(self) -> set[tuple[str, str]]:
-        """``(adapter, path)`` for each ``modules_to_save`` entry that names no submodule."""
-        paths = {path for path, _ in self.base_model.named_modules()}
-        return {
-            (name, path)
-            for name, tuner in self.tuners.items()
-            for path in tuner.config.modules_to_save or []
-            if path not in paths
-        }
+    def _check_modules_to_save(self) -> None:
+        """Refuse ``modules_to_save`` entries that overlap an adapted block or name no submodule.
 
-    def _unresolved_message(self, adapter_name: str, path: str) -> str:
-        """Why a ``modules_to_save`` entry resolves to nothing; it is then neither trained nor saved."""
-        adapted = next(
-            (layer for tuner in self.tuners.values() for layer in tuner.layers if path.startswith(f"{layer}.")),
-            None,
-        )
-        where = (
-            f"points into the adapted block {adapted!r}, whose pretrained submodules are now under "
-            f"{adapted + '.base_layer'!r} (e.g. {path.replace(adapted, adapted + '.base_layer', 1)!r})"
-            if adapted is not None
-            else "matches no submodule"
-        )
-        return f"modules_to_save entry {path!r} of adapter {adapter_name!r} {where}; it is neither trained nor saved."
+        An adapted block is trained and saved by its adapter (its pretrained
+        modules sit frozen under ``<block>.base_layer``), so an entry naming it,
+        lying inside it or containing it would train or save it a second way.
+        Every adapter's entries are checked against every adapted block, so an
+        adapter cannot break another's. Mirrors PEFT, which raises ``ValueError``
+        for targets "not found in the base model" and for ``modules_to_save``
+        matches inside a tuner layer.
+        """
+        paths = {path for path, _ in self.base_model.named_modules()}
+        problems = [
+            f"modules_to_save entry {entry!r} of adapter {name!r} {problem}"
+            for name, tuner in self.tuners.items()
+            for entry in tuner.config.modules_to_save or []
+            if (problem := self._modules_to_save_problem(entry, paths))
+        ]
+        if problems:
+            msg = "\n".join(problems)
+            raise ValueError(msg)
+
+    def _modules_to_save_problem(self, entry: str, paths: set[str]) -> str:
+        """Why ``entry`` cannot be a ``modules_to_save`` entry, or ``""`` if it can."""
+        for owner, tuner in self.tuners.items():
+            for block in tuner.layers:
+                if relation := _overlap(entry, block):
+                    return (
+                        f"{relation} the adapted block {block!r} of adapter {owner!r}: an adapted block is "
+                        f"trained and saved only through its adapter (its pretrained modules stay frozen "
+                        f"under {block + '.base_layer'!r}). This is almost certainly not the intended behavior."
+                    )
+        if entry not in paths:
+            return "not found in the base model. Please check modules_to_save and try again."
+        return ""
+
+    @contextmanager
+    def _restored_on_error(self) -> Iterator[None]:
+        """Undo every change to the module tree, the tuners and ``requires_grad`` if the body raises."""
+        tuners = list(self.tuners.items())
+        layers = {name: dict(tuner.layers) for name, tuner in tuners}
+        requires_grad = [(p, p.requires_grad) for p in self.parameters()]
+        try:
+            yield
+        except BaseException:
+            for tuner in self.tuners.values():
+                tuner.remove(self.base_model)
+            self.tuners.clear()
+            for name, tuner in tuners:
+                for path, layer in layers[name].items():
+                    self.base_model.set_submodule(path, layer)
+                tuner.layers.update(layers[name])
+                self.tuners[name] = tuner
+            for p, flag in requires_grad:
+                p.requires_grad_(flag)
+            raise
 
     def _sync_enabled(self) -> None:
         """Enable exactly the tuners of active adapters, unless adapters are disabled."""

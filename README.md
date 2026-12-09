@@ -82,7 +82,8 @@ The main entry points mirror PEFT naming where useful:
 - `register_deflect_method(...)` is the extension point for future tuners
 
 The wrapper freezes the base model by default. `modules_to_save` can mark selected base submodules as
-trainable and included in adapter checkpoints.
+trainable and included in adapter checkpoints. Entries must lie outside the adapted blocks and name existing
+submodules; otherwise `add_adapter` raises `ValueError`.
 
 ## Backbone contract
 
@@ -94,7 +95,7 @@ contract; real checkpoints still need to match that layout or be shimmed before 
 ## Tests
 
 ```bash
-pytest tests/    # 226 tests
+pytest tests/    # 260 tests
 ```
 
 Most of the suite uses synthetic ViT and detector fixtures that match the required block layout, so it
@@ -206,12 +207,14 @@ Other changes:
 - `BaseTunerLayer.__init__` takes the adapted module (`base_layer`) as a required argument.
 - `deflect_parameters()` yields only the adapter's own parameters (before, it included the frozen
   pretrained weights of the adapted blocks).
-- A `modules_to_save` entry that points inside an adapted block needs the `base_layer` segment
-  (`blocks.0.base_layer.norm2`, not `blocks.0.norm2`); paths outside adapted blocks are unchanged. This
-  also applies across adapters: if a later `add_adapter` adapts a block that an earlier adapter's
-  `modules_to_save` points into, the earlier entry stops resolving. An entry that resolves to nothing is
-  neither trained nor saved; `add_adapter` warns about it (naming the adapter and, for adapted blocks,
-  the `base_layer` path) instead of skipping it silently.
+- `add_adapter` (and the constructor) raise `ValueError` for a `modules_to_save` entry that names an
+  adapted block (`blocks.0`), lies inside one (`blocks.0.norm2`, `blocks.0.base_layer.norm2`), contains
+  one (`blocks`), or matches no submodule; the message names the adapter, the entry and the reason. An
+  adapted block is trained and saved only through its adapter (for Transport, `unfreeze` covers
+  `norm2` / `ls1` / `ls2`). Every adapter's entries are checked, so adapting a block that an earlier
+  adapter's `modules_to_save` covers is refused too. A refused `add_adapter` leaves the model exactly
+  as it was (a re-added adapter keeps its old version). In 0.1.x such entries were trained and saved
+  under their old paths, or skipped silently when they matched nothing.
 
 ## Method attribution
 
