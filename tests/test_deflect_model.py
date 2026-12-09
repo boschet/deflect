@@ -12,7 +12,8 @@ import re
 import pytest
 import torch
 
-from deflect import DeflectModel, TransportConfig
+from deflect import DeflectConfig, DeflectModel, TransportConfig
+from deflect.tuners.transport.layer import AdapterBlock
 
 
 def _x(embed_dim: int = 16, n: int = 5, b: int = 1) -> torch.Tensor:
@@ -143,6 +144,19 @@ def test_enabled_tuners_are_exactly_the_active_adapters(vit) -> None:
         model.set_adapter(active)
         assert {n for n, t in model.tuners.items() if t.enabled} == set(active)
         assert {i for i in range(3) if vit.blocks[i]._enabled} == {names.index(n) for n in active}
+
+
+def test_failed_re_add_leaves_the_existing_adapter_intact(vit) -> None:
+    """Re-adding an existing name with an unregistered type fails before anything
+    is removed: the old adapter keeps its tuner, its blocks and its active state."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    tuner = model.tuners["default"]
+    with pytest.raises(ValueError, match="Unknown deflect_type 'NOPE'"):
+        model.add_adapter("default", DeflectConfig(deflect_type="NOPE"))
+    assert model.tuners["default"] is tuner
+    assert isinstance(vit.blocks[0], AdapterBlock)
+    assert model.active_adapters == ["default"]
+    assert tuner.enabled is True
 
 
 def test_set_adapter_with_str(vit) -> None:

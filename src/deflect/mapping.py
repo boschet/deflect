@@ -56,11 +56,11 @@ def get_deflect_config(config_dict: dict) -> DeflectConfig:
     return DeflectConfig.from_dict(config_dict)
 
 
-def create_tuner(deflect_config: DeflectConfig, model: nn.Module, adapter_name: str) -> BaseTuner:
-    """Build the registered tuner for ``deflect_config.deflect_type``, injecting it into ``model``.
+def tuner_cls_for(deflect_config: DeflectConfig) -> type[BaseTuner]:
+    """The registered tuner class for ``deflect_config.deflect_type``.
 
-    The single place a ``deflect_type`` is resolved to its tuner class, so every entry
-    point fails the same way on an unregistered type.
+    The single place a ``deflect_type`` is resolved, so every entry point fails the
+    same way on an unregistered type.
     """
     tuner_cls = DEFLECT_TYPE_TO_TUNER_MAPPING.get(deflect_config.deflect_type or "")
     if tuner_cls is None:
@@ -68,7 +68,12 @@ def create_tuner(deflect_config: DeflectConfig, model: nn.Module, adapter_name: 
             f"Unknown deflect_type {deflect_config.deflect_type!r}. Registered: {sorted(DEFLECT_TYPE_TO_TUNER_MAPPING)}"
         )
         raise ValueError(msg)
-    return tuner_cls(model, deflect_config, adapter_name)
+    return tuner_cls
+
+
+def create_tuner(deflect_config: DeflectConfig, model: nn.Module, adapter_name: str) -> BaseTuner:
+    """Build the registered tuner for ``deflect_config.deflect_type``, injecting it into ``model``."""
+    return tuner_cls_for(deflect_config)(model, deflect_config, adapter_name)
 
 
 def wrapper_cls_for(deflect_config: DeflectConfig, default: type[DeflectModel]) -> type[DeflectModel]:

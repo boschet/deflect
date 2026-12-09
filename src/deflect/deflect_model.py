@@ -17,7 +17,7 @@ from torch import nn
 
 from .config import DeflectConfig
 from .constants import TaskType
-from .mapping import create_tuner, register_task_model, wrapper_cls_for
+from .mapping import register_task_model, tuner_cls_for, wrapper_cls_for
 from .tuners.tuners_utils import TunerDict
 from .utils.other import modules_to_save
 from .utils.save_and_load import (
@@ -60,10 +60,11 @@ class DeflectModel(nn.Module):
 
     def add_adapter(self, adapter_name: str, deflect_config: DeflectConfig) -> None:
         """Inject a new adapter. As in PEFT, it does not become active: use :meth:`set_adapter`."""
+        tuner_cls = tuner_cls_for(deflect_config)  # validate before touching an existing adapter
         # Re-add overwrites: PEFT tolerates this, and so do we (uninstall first).
         if adapter_name in self.tuners:
             self.tuners.pop(adapter_name).remove(self.base_model)
-        self.tuners[adapter_name] = create_tuner(deflect_config, self.base_model, adapter_name)
+        self.tuners[adapter_name] = tuner_cls(self.base_model, deflect_config, adapter_name)
         # Under inference_mode everything stays frozen, including modules_to_save
         # (mirrors PEFT, where inference_mode freezes the whole adapted model).
         for _, module in modules_to_save(self.base_model, deflect_config):
