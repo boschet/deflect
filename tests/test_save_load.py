@@ -529,3 +529,17 @@ def test_keys_outside_the_known_sections_raise(vit) -> None:
     sd = {**get_deflect_model_state_dict(model), "default.foo.bar": torch.zeros(1)}
     with pytest.raises(ValueError, match=r"default\.foo\.bar|foo\.bar"):
         set_deflect_model_state_dict(model, sd)
+
+
+def test_adding_a_trainable_adapter_unfreezes_an_adapter_loaded_frozen(tmp_path) -> None:
+    """PEFT parity (``inject_adapter`` re-applies the active set with the new config's
+    ``inference_mode``; ``set_adapter`` defaults to ``inference_mode=False``): an active
+    adapter loaded with ``is_trainable=False`` becomes trainable again."""
+    torch.manual_seed(0)
+    DeflectModel(FakeViT(), TransportConfig(target_blocks=[0])).save_pretrained(tmp_path)
+    model = DeflectModel.from_pretrained(FakeViT(), tmp_path)
+    assert {p.requires_grad for p in model.deflect_parameters("default")} == {False}
+    model.add_adapter("second", TransportConfig(target_blocks=[1]))
+    assert {p.requires_grad for p in model.deflect_parameters("default")} == {True}
+    model.set_adapter("default", inference_mode=True)
+    assert {p.requires_grad for p in model.deflect_parameters("default")} == {False}

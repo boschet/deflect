@@ -168,7 +168,10 @@ Other changes:
   PEFT); call `set_adapter`. `set_adapter(names, inference_mode=False)` moves trainability with activation,
   as in PEFT: the active adapters and their `modules_to_save` become trainable (frozen with
   `inference_mode=True`), every other adapter and its `modules_to_save` are frozen. In 0.1.x, every
-  adapter stayed trainable. Deleting the last active adapter activates the first remaining one by name,
+  adapter stayed trainable. Also as in PEFT, `add_adapter` re-applies this with the new config's
+  `inference_mode`, so adding a trainable adapter makes an active adapter loaded with
+  `from_pretrained(..., is_trainable=False)` trainable again (as does `set_adapter(name)`); pass
+  `inference_mode=True` to `set_adapter` to freeze it again. Deleting the last active adapter activates the first remaining one by name,
   with a warning.
 - `unload()` leaves the wrapper without adapters.
 - `DeflectModel._tuners` is replaced by the public `DeflectModel.tuners`. `BaseTuner` is an `nn.Module`:
