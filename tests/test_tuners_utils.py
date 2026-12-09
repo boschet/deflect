@@ -11,7 +11,7 @@ from helpers import FakeBlock
 
 from deflect import DeflectModel, TransportConfig
 from deflect.tuners.transport.layer import AdapterBlock
-from deflect.tuners.tuners_utils import BaseTuner, TunerDict
+from deflect.tuners.tuners_utils import BaseTuner, BaseTunerLayer, TunerDict
 
 # ---------------------------------------------------------------------- BaseTuner abstractions
 
@@ -73,5 +73,9 @@ def test_tuner_dict_is_a_module_dict(vit) -> None:
 
 
 def test_tuner_layer_requires_the_module_it_adapts() -> None:
-    with pytest.raises(TypeError):
-        AdapterBlock()  # type: ignore[call-arg]
+    """``BaseTunerLayer`` keeps the adapted module as ``base_layer``; constructing it
+    without one is an error (it took no arguments in 0.1.x)."""
+    with pytest.raises(TypeError, match="base_layer"):
+        BaseTunerLayer()  # type: ignore[call-arg]
+    block = FakeBlock()
+    assert BaseTunerLayer(block).get_base_layer() is block
