@@ -8,6 +8,7 @@ Inspired by PEFT's ``tests/test_custom_models.py`` (multi-adapter scenarios,
 from __future__ import annotations
 
 import re
+import warnings
 
 import pytest
 import torch
@@ -73,6 +74,35 @@ def test_add_adapter_applies_modules_to_save(vit) -> None:
     model.add_adapter("second", TransportConfig(target_blocks=[1], modules_to_save=["blocks.3"]))
     model.set_adapter("second")
     assert all(p.requires_grad for p in vit.blocks[3].parameters())
+
+
+def test_modules_to_save_into_an_adapted_block_warns(vit) -> None:
+    """A name that points into a block adapted by the same adapter no longer
+    resolves (its submodules moved under ``base_layer``); it is not silently skipped."""
+    with pytest.warns(
+        UserWarning, match=r"'blocks\.0\.norm2'.*adapted block 'blocks\.0'.*'blocks\.0\.base_layer\.norm2'"
+    ):
+        DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.0.norm2"]))
+
+
+def test_modules_to_save_matching_nothing_warns(vit) -> None:
+    with pytest.warns(UserWarning, match=r"'blocks\.9' of adapter 'default' matches no submodule"):
+        DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.9"]))
+
+
+def test_adapting_a_block_another_adapter_saves_warns(vit) -> None:
+    """Adding an adapter over a block named in an earlier adapter's ``modules_to_save``
+    makes that name stop resolving; the earlier adapter is named in the warning."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.1.norm2"]))
+    with pytest.warns(UserWarning, match=r"'blocks\.1\.norm2' of adapter 'default'.*adapted block 'blocks\.1'"):
+        model.add_adapter("second", TransportConfig(target_blocks=[1]))
+
+
+def test_resolving_modules_to_save_do_not_warn(vit) -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        model = DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.0.base_layer.norm2"]))
+        model.add_adapter("second", TransportConfig(target_blocks=[1], modules_to_save=["blocks.2"]))
 
 
 def test_modules_to_save_becomes_trainable(vit) -> None:

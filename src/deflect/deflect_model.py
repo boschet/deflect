@@ -65,10 +65,13 @@ class DeflectModel(nn.Module):
         re-applied with the new config's ``inference_mode``.
         """
         tuner_cls = tuner_cls_for(deflect_config)  # validate before touching an existing adapter
+        unresolved_before = {entry for entry in self._unresolved_modules_to_save() if entry[0] != adapter_name}
         # Re-add overwrites: PEFT tolerates this, and so do we (uninstall first).
         if adapter_name in self.tuners:
             self.tuners.pop(adapter_name).remove(self.base_model)
         self.tuners[adapter_name] = tuner_cls(self.base_model, deflect_config, adapter_name)
+        for name, path in sorted(self._unresolved_modules_to_save() - unresolved_before):
+            warnings.warn(self._unresolved_message(name, path), stacklevel=2)
         self._sync_enabled()
         self._set_trainable(inference_mode=deflect_config.inference_mode)
 
@@ -137,6 +140,30 @@ class DeflectModel(nn.Module):
         for name in self._active_adapters:
             for _, module in modules_to_save(self.base_model, self.tuners[name].config):
                 module.requires_grad_(trainable)
+
+    def _unresolved_modules_to_save(self) -> set[tuple[str, str]]:
+        """``(adapter, path)`` for each ``modules_to_save`` entry that names no submodule."""
+        paths = {path for path, _ in self.base_model.named_modules()}
+        return {
+            (name, path)
+            for name, tuner in self.tuners.items()
+            for path in tuner.config.modules_to_save or []
+            if path not in paths
+        }
+
+    def _unresolved_message(self, adapter_name: str, path: str) -> str:
+        """Why a ``modules_to_save`` entry resolves to nothing; it is then neither trained nor saved."""
+        adapted = next(
+            (layer for tuner in self.tuners.values() for layer in tuner.layers if path.startswith(f"{layer}.")),
+            None,
+        )
+        where = (
+            f"points into the adapted block {adapted!r}, whose pretrained submodules are now under "
+            f"{adapted + '.base_layer'!r} (e.g. {path.replace(adapted, adapted + '.base_layer', 1)!r})"
+            if adapted is not None
+            else "matches no submodule"
+        )
+        return f"modules_to_save entry {path!r} of adapter {adapter_name!r} {where}; it is neither trained nor saved."
 
     def _sync_enabled(self) -> None:
         """Enable exactly the tuners of active adapters, unless adapters are disabled."""
