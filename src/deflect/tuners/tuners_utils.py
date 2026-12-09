@@ -63,6 +63,11 @@ class BaseTunerLayer(nn.Module):
         self.trainable_base_names: tuple[str, ...] = ()
         self._enabled = True
 
+    @property
+    def enabled(self) -> bool:
+        """Whether the adapter runs in ``forward`` (else the layer behaves as ``base_layer``)."""
+        return self._enabled
+
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = enabled
 

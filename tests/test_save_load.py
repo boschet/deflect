@@ -13,7 +13,7 @@ import sys
 
 import pytest
 import torch
-from helpers import FakeViT
+from helpers import FakeViT, weights_file
 
 from deflect import DeflectConfig, DeflectModel, DeflectModelForDetection, TransportConfig
 from deflect.utils.save_and_load import (
@@ -255,10 +255,10 @@ def test_saved_as_old_loads_under_new_name(tmp_path) -> None:
     fresh = FakeViT()
     fresh_model = DeflectModel(fresh, TransportConfig(target_blocks=[0]), adapter_name="new")
     result = load_deflect_weights(fresh_model, sub, "new")
-    # _rewrite_adapter_prefix handles the old→new rename: no incoming key should
-    # be unexpected. (``missing_keys`` lists frozen submodules we deliberately
-    # don't save — that's expected, not a load failure.)
+    # _rewrite_adapter_prefix handles the old→new rename: every key is consumed
+    # and every adapter key is present.
     assert result.unexpected_keys == []
+    assert result.missing_keys == []
     # The renamed adapter weights load identically.
     fresh_sd = get_deflect_model_state_dict(fresh_model, adapter_name="new")
     for k, v in saved_sd.items():
@@ -301,13 +301,13 @@ def test_unfrozen_norm2_survives_save_load_round_trip(tmp_path) -> None:
 
 
 def test_saved_state_excludes_frozen_base_attention(vit) -> None:
-    """Regression: saved adapter weights are HR-QKV-scoped. The frozen
-    ``lr_qkv``/``proj`` copies of the base attention must NOT be bundled in — they
-    are redundant and would clobber a different base model on load."""
+    """Regression: saved adapter weights are HR-QKV-scoped. The frozen pretrained
+    weights (``base_layer``: attention ``qkv``/``proj``, norms, MLP) must NOT be
+    bundled in -- they are redundant and would clobber a different base model on load."""
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
     sd = get_deflect_model_state_dict(model)
     assert sd, "expected adapter weights"
-    assert all("lr_qkv" not in k and "proj" not in k for k in sd)
+    assert all("base_layer" not in k for k in sd)
     assert any("hr_qkv" in k for k in sd)
 
 
@@ -411,6 +411,7 @@ def test_exact_round_trip_reports_no_missing_or_unexpected_keys(tmp_path, safe_s
     torch.manual_seed(0)
     cfg = TransportConfig(target_blocks=[0, 2], unfreeze=["norm2"])
     DeflectModel(FakeViT(), cfg).save_pretrained(tmp_path, safe_serialization=safe_serialization)
+    assert (tmp_path / "default" / weights_file(safe_serialization)).is_file()
     fresh = DeflectModel(FakeViT(), TransportConfig(target_blocks=[0, 2], unfreeze=["norm2"]))
     result = load_deflect_weights(fresh, tmp_path / "default", "default")
     assert result.missing_keys == []
@@ -435,6 +436,7 @@ def test_multi_adapter_round_trip(tmp_path, safe_serialization) -> None:
         for p in model.deflect_parameters():
             p.add_(0.1)
     model.save_pretrained(tmp_path, safe_serialization=safe_serialization)
+    assert all((tmp_path / name / weights_file(safe_serialization)).is_file() for name in ("default", "second"))
 
     torch.manual_seed(0)
     reloaded = DeflectModel.from_pretrained(FakeViT(), tmp_path, adapter_name="default")
@@ -460,6 +462,7 @@ def test_shared_adapter_round_trips_and_stays_tied(tmp_path, safe_serialization)
         for p in model.deflect_parameters():
             p.add_(0.1)
     model.save_pretrained(tmp_path, safe_serialization=safe_serialization)
+    assert (tmp_path / "default" / weights_file(safe_serialization)).is_file()
 
     torch.manual_seed(0)
     reloaded = DeflectModel.from_pretrained(FakeViT(), tmp_path, is_trainable=True)

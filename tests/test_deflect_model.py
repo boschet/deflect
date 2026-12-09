@@ -36,7 +36,7 @@ def test_base_model_frozen_on_construction(vit) -> None:
 
 
 def test_only_hr_qkv_params_trainable(vit) -> None:
-    """lr_qkv and proj are frozen copies; only hr_qkv is trainable."""
+    """The pretrained block (``base_layer``) stays frozen; only hr_qkv is trainable."""
     model = DeflectModel(vit, TransportConfig(target_blocks=[0, 1]))
     trainable = [n for n, p in model.named_parameters() if p.requires_grad]
     assert trainable, "expected at least one trainable param"
@@ -174,7 +174,7 @@ def test_enabled_tuners_are_exactly_the_active_adapters(vit) -> None:
     for active in (["second"], ["default", "third"], ["third"]):
         model.set_adapter(active)
         assert {n for n, t in model.tuners.items() if t.enabled} == set(active)
-        assert {i for i in range(3) if vit.blocks[i]._enabled} == {names.index(n) for n in active}
+        assert {i for i in range(3) if vit.blocks[i].enabled} == {names.index(n) for n in active}
 
 
 def _trainable(params) -> set[bool]:
@@ -498,11 +498,11 @@ def test_set_adapter_then_disable_restores_active_set(vit) -> None:
     model.add_adapter("second", TransportConfig(target_blocks=[1]))
     model.set_adapter("default")  # 'second' becomes inactive
     assert model.tuners["second"].enabled is False
-    assert vit.blocks[1]._enabled is False
+    assert vit.blocks[1].enabled is False
     with model.disable_adapter():
         pass
     assert model.tuners["second"].enabled is False
-    assert vit.blocks[1]._enabled is False
+    assert vit.blocks[1].enabled is False
 
 
 # ---------------------------------------------------------------------- merge_and_unload: mergeable tuners

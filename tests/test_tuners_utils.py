@@ -26,7 +26,7 @@ def test_set_enabled_propagates_to_blocks(vit) -> None:
     tuner = model.tuners["default"]
     tuner.set_enabled(False)
     assert tuner.enabled is False
-    assert vit.blocks[0]._enabled is False
+    assert vit.blocks[0].enabled is False
 
 
 def test_tuner_parameters_non_empty(vit) -> None:

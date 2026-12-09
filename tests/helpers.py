@@ -8,13 +8,19 @@
 * ``StochasticDropPath``: timm's per-sample stochastic depth, for drop-path tests.
 * ``assemble_streams`` / ``drive_blocks``: the canonical caller loop documented in
   ``deflect.tuners.transport.model``.
+* ``weights_file``: the weight file a save must produce (skips safetensors cases
+  when safetensors is not installed, instead of passing on the ``.bin`` fallback).
 """
 
 from __future__ import annotations
 
+import importlib.util
+
+import pytest
 import torch
 from torch import nn
 
+from deflect.constants import SAFETENSORS_WEIGHTS_NAME, WEIGHTS_NAME
 from deflect.tuners.transport.layer import AdapterBlock
 
 EMBED_DIM = 16
@@ -161,3 +167,17 @@ def drive_blocks(backbone, lr, hr):
     for blk in backbone.blocks:
         lr = blk(lr, hr) if isinstance(blk, AdapterBlock) else blk(lr)
     return lr
+
+
+HAS_SAFETENSORS = importlib.util.find_spec("safetensors") is not None
+
+
+def weights_file(safe_serialization: bool) -> str:
+    """The adapter weight file ``save_pretrained(safe_serialization=...)`` must write.
+
+    Skips the safetensors case when safetensors is not installed: the save would
+    silently fall back to ``.bin`` and the test would not exercise safetensors.
+    """
+    if safe_serialization and not HAS_SAFETENSORS:
+        pytest.skip("safetensors is not installed; the safetensors path cannot be exercised")
+    return SAFETENSORS_WEIGHTS_NAME if safe_serialization else WEIGHTS_NAME

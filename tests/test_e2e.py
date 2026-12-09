@@ -26,7 +26,7 @@ import importlib.util
 import pytest
 import torch
 import torch.nn.functional as F
-from helpers import StochasticDropPath, assemble_streams, drive_blocks
+from helpers import StochasticDropPath, assemble_streams, drive_blocks, weights_file
 from torch import nn
 
 from deflect import DeflectModel, TransportConfig, get_deflect_model_state_dict
@@ -334,6 +334,7 @@ def test_save_load_round_trip_reproduces_trained_output(tmp_path, safe_serializa
 
     sub = tmp_path / ("safe" if safe_serialization else "bin")
     model.save_pretrained(sub, safe_serialization=safe_serialization)
+    assert (sub / "default" / weights_file(safe_serialization)).is_file()
 
     reloaded = DeflectModel.from_pretrained(fresh, sub, adapter_name="default")
     rt = reloaded.tuners["default"]
@@ -355,7 +356,7 @@ def test_saved_state_contains_only_adapter_weights() -> None:
     assert any("t_map" in k for k in sd)
     assert any("hr_cls" in k for k in sd)
     for k in sd:
-        assert "lr_qkv" not in k, f"frozen base copy leaked into checkpoint: {k}"
+        assert "base_layer" not in k, f"frozen pretrained weight leaked into checkpoint: {k}"
         assert ".proj." not in k, f"frozen base copy leaked into checkpoint: {k}"
         assert "norm1" not in k, f"frozen base copy leaked: {k}"
         assert "norm2" not in k, f"frozen base copy leaked: {k}"
