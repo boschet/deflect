@@ -33,8 +33,9 @@ model.print_trainable_parameters()
 
 `TRANSPORT` is dual-stream. The wrapper does not invent a full model forward pass; caller code is
 responsible for preprocessing the high-resolution embedding (`T_map`, HR-to-LR norm matching, HR CLS
-prefix) and passing `(lr_embedding, hr_embedding)` through the adapted blocks. See the module docstring
-at `src/deflect/tuners/transport/model.py` for the canonical caller pattern.
+prefix) and passing `(lr_embedding, hr_embedding)` through the adapted blocks. The helpers for this
+(`preprocess_hr`, `hr_cls_token`) live on the adapter's tuner, `model.tuners["default"]`. See the module
+docstring at `src/deflect/tuners/transport/model.py` for the canonical caller pattern.
 
 ## Design
 
@@ -71,7 +72,11 @@ path.
 The main entry points mirror PEFT naming where useful:
 
 - `get_deflect_model(model, config)` wraps a model and injects the configured tuner
-- `inject_adapter_in_model(config, model)` mutates a model without the wrapper
+- `DeflectModel.tuners[name]` is an adapter's tuner (an `nn.Module` holding its auxiliary modules and
+  caller helpers); `add_adapter` / `set_adapter` / `delete_adapter` / `disable_adapter()` follow PEFT's
+  semantics (a newly added adapter is not active until `set_adapter`)
+- `inject_adapter_in_model(config, model)` mutates a model without the wrapper (layers only; the
+  tuner and its auxiliary modules are not returned)
 - `DeflectModel.save_pretrained(...)` writes adapter-scoped config and weights
 - `DeflectModel.from_pretrained(...)` reloads an adapter into a compatible base model
 - `register_deflect_method(...)` is the extension point for future tuners
@@ -89,7 +94,7 @@ contract; real checkpoints still need to match that layout or be shimmed before 
 ## Tests
 
 ```bash
-pytest tests/    # 193 tests
+pytest tests/    # 226 tests
 ```
 
 Most of the suite uses synthetic ViT and detector fixtures that match the required block layout, so it
@@ -130,6 +135,47 @@ same directory:
 
 Adapter weights are saved per adapter subdirectory. Safetensors is used when available; otherwise the
 package falls back to PyTorch `.bin` files.
+
+## Migrating from 0.1
+
+0.2.0 rebuilds the core on PyTorch's module tree, following PEFT's tuner-layer pattern: an adapted block
+keeps the pretrained block as its `base_layer`, and each adapter's tuner is an `nn.Module` registered in
+`DeflectModel.tuners`. The checkpoint layout changed, and there is no compatibility shim: loading an
+adapter saved by 0.1.x raises a `ValueError`. To keep a 0.1.x adapter, rename its weight keys as in the
+table below.
+
+Adapter checkpoint keys (`deflect_model.safetensors` / `.bin`), for an adapter named `default`:
+
+| 0.1.x                                    | 0.2.0                                                    |
+| ---                                      | ---                                                      |
+| `default.block_<i>.attn.hr_qkv.<param>`  | `default.layers.<block path>.attn.hr_qkv.<param>`        |
+| `default.block_<i>.<norm2/ls1/ls2>.<param>` (`unfreeze`) | `default.layers.<block path>.base_layer.<norm2/ls1/ls2>.<param>` |
+| `default.t_map.<param>`                  | `default.aux.t_map.<param>`                              |
+| `default.hr_cls.hr_cls_token`            | `default.aux.hr_cls.hr_cls_token`                        |
+| `default.modules_to_save.<module>.<param>` | unchanged                                              |
+
+`<block path>` is the block's path in the base model, e.g. `blocks.0` or `backbone.blocks.0`.
+
+Full-model state dicts (`DeflectModel.state_dict()`, e.g. in Lightning checkpoints) change too: an
+adapted block's pretrained weights move under `base_layer` (`base_model.blocks.0.norm1.weight` →
+`base_model.blocks.0.base_layer.norm1.weight`, `base_model.blocks.0.attn.lr_qkv.*` →
+`base_model.blocks.0.base_layer.attn.qkv.*`, `...attn.proj.*` → `...base_layer.attn.proj.*`), and the
+auxiliary modules move from `_tuner_modules.<adapter>.*` to `tuners.<adapter>.aux.*`.
+
+Other changes:
+
+- `add_adapter` no longer activates the new adapter (as in PEFT); call `set_adapter`. Deleting the last
+  active adapter activates the first remaining one by name, with a warning.
+- `unload()` leaves the wrapper without adapters.
+- `DeflectModel._tuners` is replaced by the public `DeflectModel.tuners`. `BaseTuner` is an `nn.Module`:
+  `_inject(model)` and `remove(model)` take the base model, `parameters()` is now `nn.Module`'s (the
+  adapter's parameters are `adapter_parameters()`), and `set_active` is removed (use `set_enabled`).
+- `UntangledAttention` owns only `hr_qkv` and takes the pretrained attention as a call argument;
+  `AdapterBlock.forward_base`, `forward_lr_displacement` and `UntangledAttention.forward_base` are removed
+  (the disabled path runs `base_layer`). The pretrained submodules are reached through
+  `AdapterBlock.base_layer`.
+- `deflect_parameters()` yields only the adapter's own parameters (before, it included the frozen
+  pretrained weights of the adapted blocks).
 
 ## Method attribution
 
