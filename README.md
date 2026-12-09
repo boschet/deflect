@@ -74,7 +74,7 @@ The main entry points mirror PEFT naming where useful:
 - `get_deflect_model(model, config)` wraps a model and injects the configured tuner
 - `DeflectModel.tuners[name]` is an adapter's tuner (an `nn.Module` holding its auxiliary modules and
   caller helpers); `add_adapter` / `set_adapter` / `delete_adapter` / `disable_adapter()` follow PEFT's
-  semantics (a newly added adapter is not active until `set_adapter`)
+  semantics (a newly added adapter is neither active nor trainable until `set_adapter`)
 - `inject_adapter_in_model(config, model)` mutates a model without the wrapper (layers only; the
   tuner and its auxiliary modules are not returned)
 - `DeflectModel.save_pretrained(...)` writes adapter-scoped config and weights
@@ -164,8 +164,12 @@ auxiliary modules move from `_tuner_modules.<adapter>.*` to `tuners.<adapter>.au
 
 Other changes:
 
-- `add_adapter` no longer activates the new adapter (as in PEFT); call `set_adapter`. Deleting the last
-  active adapter activates the first remaining one by name, with a warning.
+- `add_adapter` no longer activates the new adapter, and the new adapter is frozen until activated (as in
+  PEFT); call `set_adapter`. `set_adapter(names, inference_mode=False)` moves trainability with activation,
+  as in PEFT: the active adapters and their `modules_to_save` become trainable (frozen with
+  `inference_mode=True`), every other adapter and its `modules_to_save` are frozen. In 0.1.x, every
+  adapter stayed trainable. Deleting the last active adapter activates the first remaining one by name,
+  with a warning.
 - `unload()` leaves the wrapper without adapters.
 - `DeflectModel._tuners` is replaced by the public `DeflectModel.tuners`. `BaseTuner` is an `nn.Module`:
   `_inject(model)` and `remove(model)` take the base model, `parameters()` is now `nn.Module`'s (the

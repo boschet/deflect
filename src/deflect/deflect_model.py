@@ -59,19 +59,25 @@ class DeflectModel(nn.Module):
     # -------------------------------------------------------------- adapters
 
     def add_adapter(self, adapter_name: str, deflect_config: DeflectConfig) -> None:
-        """Inject a new adapter. As in PEFT, it does not become active: use :meth:`set_adapter`."""
+        """Inject a new adapter. As in PEFT, it does not become active (nor trainable): use :meth:`set_adapter`.
+
+        Like PEFT's ``inject_adapter``, the active adapters' trainability is then
+        re-applied with the new config's ``inference_mode``.
+        """
         tuner_cls = tuner_cls_for(deflect_config)  # validate before touching an existing adapter
         # Re-add overwrites: PEFT tolerates this, and so do we (uninstall first).
         if adapter_name in self.tuners:
             self.tuners.pop(adapter_name).remove(self.base_model)
         self.tuners[adapter_name] = tuner_cls(self.base_model, deflect_config, adapter_name)
-        # Under inference_mode everything stays frozen, including modules_to_save
-        # (mirrors PEFT, where inference_mode freezes the whole adapted model).
-        for _, module in modules_to_save(self.base_model, deflect_config):
-            module.requires_grad_(not deflect_config.inference_mode)
         self._sync_enabled()
+        self._set_trainable(inference_mode=deflect_config.inference_mode)
 
-    def set_adapter(self, adapter_name: str | list[str]) -> None:
+    def set_adapter(self, adapter_name: str | list[str], inference_mode: bool = False) -> None:
+        """Activate the named adapter(s).
+
+        As in PEFT, the activated adapters (and their ``modules_to_save``) become
+        trainable unless ``inference_mode``; every other adapter is frozen.
+        """
         names = [adapter_name] if isinstance(adapter_name, str) else list(adapter_name)
         for name in names:
             if name not in self.tuners:
@@ -79,6 +85,7 @@ class DeflectModel(nn.Module):
                 raise ValueError(msg)
         self._active_adapters = names
         self._sync_enabled()
+        self._set_trainable(inference_mode)
 
     def delete_adapter(self, adapter_name: str) -> None:
         """Remove an adapter. If it was the last active one, the first remaining
@@ -93,6 +100,7 @@ class DeflectModel(nn.Module):
                     stacklevel=2,
                 )
                 self._active_adapters = [successor]
+            self._set_trainable(inference_mode=False)  # as PEFT re-sets the remaining active adapters
         self._sync_enabled()
 
     @property
@@ -113,6 +121,22 @@ class DeflectModel(nn.Module):
         finally:
             self._disabled = previous
             self._sync_enabled()
+
+    def _set_trainable(self, inference_mode: bool) -> None:
+        """PEFT's rule: active adapters (and their ``modules_to_save``) are trainable
+        unless ``inference_mode``; inactive adapters are frozen."""
+        trainable = not inference_mode
+        for name, tuner in self.tuners.items():
+            for p in tuner.adapter_parameters():
+                p.requires_grad_(trainable and name in self._active_adapters)
+        # modules_to_save are base modules that adapters may share: freeze all, then
+        # re-enable those of the active adapters.
+        for tuner in self.tuners.values():
+            for _, module in modules_to_save(self.base_model, tuner.config):
+                module.requires_grad_(False)
+        for name in self._active_adapters:
+            for _, module in modules_to_save(self.base_model, self.tuners[name].config):
+                module.requires_grad_(trainable)
 
     def _sync_enabled(self) -> None:
         """Enable exactly the tuners of active adapters, unless adapters are disabled."""

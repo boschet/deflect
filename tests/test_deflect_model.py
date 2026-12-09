@@ -71,6 +71,7 @@ def test_add_adapter_applies_modules_to_save(vit) -> None:
     later ``add_adapter`` left the named modules frozen (but still saved them)."""
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
     model.add_adapter("second", TransportConfig(target_blocks=[1], modules_to_save=["blocks.3"]))
+    model.set_adapter("second")
     assert all(p.requires_grad for p in vit.blocks[3].parameters())
 
 
@@ -144,6 +145,41 @@ def test_enabled_tuners_are_exactly_the_active_adapters(vit) -> None:
         model.set_adapter(active)
         assert {n for n, t in model.tuners.items() if t.enabled} == set(active)
         assert {i for i in range(3) if vit.blocks[i]._enabled} == {names.index(n) for n in active}
+
+
+def _trainable(params) -> set[bool]:
+    return {p.requires_grad for p in params}
+
+
+def test_add_adapter_freezes_the_new_inactive_adapter(vit) -> None:
+    """As in PEFT, an added adapter that is not active is not trainable either."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1], modules_to_save=["blocks.3"]))
+    assert _trainable(model.deflect_parameters("default")) == {True}
+    assert _trainable(model.deflect_parameters("second")) == {False}
+    assert _trainable(vit.blocks[3].parameters()) == {False}
+
+
+def test_set_adapter_moves_trainability_with_activation(vit) -> None:
+    """As in PEFT: active adapters (and their ``modules_to_save``) are trainable,
+    inactive ones are frozen."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.2"]))
+    model.add_adapter("second", TransportConfig(target_blocks=[1], modules_to_save=["blocks.3"]))
+    model.set_adapter("second")
+    assert _trainable(model.deflect_parameters("default")) == {False}
+    assert _trainable(vit.blocks[2].parameters()) == {False}
+    assert _trainable(model.deflect_parameters("second")) == {True}
+    assert _trainable(vit.blocks[3].parameters()) == {True}
+    model.set_adapter(["default", "second"])
+    assert _trainable(model.deflect_parameters()) == {True}
+
+
+def test_set_adapter_inference_mode_freezes_the_active_adapters(vit) -> None:
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0], modules_to_save=["blocks.2"]))
+    model.set_adapter("default", inference_mode=True)
+    assert _trainable(model.deflect_parameters()) == {False}
+    assert _trainable(vit.blocks[2].parameters()) == {False}
+    assert model.active_adapters == ["default"]
 
 
 def test_failed_re_add_leaves_the_existing_adapter_intact(vit) -> None:

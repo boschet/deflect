@@ -55,7 +55,8 @@ Skipped:
   modules and is registered in `DeflectModel.tuners`. See the
   `tuners/tuners_utils.py` module docstring.
 - One rule decides which tuners run: enabled iff active and not inside
-  `disable_adapter()`. `add_adapter` does not activate (PEFT semantics).
+  `disable_adapter()`. As in PEFT, `add_adapter` does not activate, and
+  trainability follows activation (`set_adapter(..., inference_mode=False)`).
 - For Transport: callers must invoke `tuner.preprocess_hr(lr, hr)` (T_map + HR-to-LR
   norm matching, `tuner = model.tuners[name]`) and prepend the `tuner.hr_cls_token()`
   parameter before driving the dual-stream block loop (the canonical caller pattern
