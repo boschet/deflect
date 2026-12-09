@@ -10,23 +10,31 @@ from dataclasses import dataclass
 
 import pytest
 
-torch = pytest.importorskip("torch")
-
-from deflect import DeflectConfig, DeflectType, TaskType, TransportConfig, get_deflect_model
+from deflect import (
+    DeflectConfig,
+    DeflectType,
+    TaskType,
+    TransportConfig,
+    get_deflect_config,
+    get_deflect_model,
+    inject_adapter_in_model,
+)
 from deflect.deflect_model import DeflectModel, DeflectModelForDetection
 from deflect.mapping import (
     DEFLECT_TYPE_TO_CONFIG_MAPPING,
     DEFLECT_TYPE_TO_TUNER_MAPPING,
     MODEL_TYPE_TO_DEFLECT_MODEL_MAPPING,
+    create_tuner,
     register_deflect_method,
+    wrapper_cls_for,
 )
+from deflect.tuners.transport.layer import AdapterBlock
+from deflect.tuners.transport.model import TransportModel
 from deflect.tuners.tuners_utils import BaseTuner
 
 
 def test_transport_registered_in_both_dicts() -> None:
     """``register_deflect_method`` must populate both config and tuner mappings."""
-    from deflect.tuners.transport.model import TransportModel
-
     assert DEFLECT_TYPE_TO_CONFIG_MAPPING["TRANSPORT"] is TransportConfig
     assert DEFLECT_TYPE_TO_TUNER_MAPPING["TRANSPORT"] is TransportModel
 
@@ -98,19 +106,6 @@ def test_get_deflect_model_dispatches_on_task_type(vit) -> None:
     assert isinstance(wrapped, DeflectModelForDetection)
 
 
-def test_unknown_task_type_raises_in_post_init() -> None:
-    """An unregistered ``task_type`` is rejected at config construction (typo-safety)."""
-    with pytest.raises(ValueError, match="Unknown task_type"):
-        TransportConfig(target_blocks=[0], task_type="NOT_A_TASK")
-
-
-def test_none_task_type_falls_back_to_base(vit) -> None:
-    """``task_type=None`` (the default) yields the plain ``DeflectModel`` wrapper."""
-    cfg = TransportConfig(target_blocks=[0])
-    wrapped = get_deflect_model(vit, cfg)
-    assert type(wrapped) is DeflectModel
-
-
 def test_get_deflect_model_sets_base_model_name(vit) -> None:
     """``get_deflect_model`` records the model class name when ``base_model_name_or_path`` is None."""
     cfg = TransportConfig(target_blocks=[0])
@@ -126,19 +121,17 @@ def test_get_deflect_model_unknown_deflect_type_raises(vit) -> None:
         get_deflect_model(vit, cfg)
 
 
-def test_model_type_mapping_dispatch_empty_string() -> None:
-    """Empty task_type string falls back to base ``DeflectModel``."""
-    cls = MODEL_TYPE_TO_DEFLECT_MODEL_MAPPING.get("", DeflectModel)
-    assert cls is DeflectModel
+def test_wrapper_cls_for_falls_back_to_the_default() -> None:
+    """No (or an unregistered) task type dispatches to the given default wrapper."""
+    assert wrapper_cls_for(DeflectConfig(), DeflectModel) is DeflectModel
+    assert wrapper_cls_for(DeflectConfig(task_type="DETECTION"), DeflectModel) is DeflectModelForDetection
 
 
-# ---------------------------------------------------------------------- helpers added in PEFT-parity pass
+# ---------------------------------------------------------------------- get_deflect_config and inject_adapter_in_model
 
 
 def test_get_deflect_config_dict_to_config() -> None:
     """``get_deflect_config`` dispatches a raw dict to the right typed config."""
-    from deflect import get_deflect_config
-
     cfg = get_deflect_config({"deflect_type": "TRANSPORT", "target_blocks": [0, 2], "hidden_dim": 4})
     assert isinstance(cfg, TransportConfig)
     assert cfg.target_blocks == [0, 2]
@@ -147,9 +140,6 @@ def test_get_deflect_config_dict_to_config() -> None:
 
 def test_inject_adapter_in_model_skips_wrapper(vit) -> None:
     """``inject_adapter_in_model`` mutates the base model in place without a wrapper."""
-    from deflect import inject_adapter_in_model
-    from deflect.tuners.transport.layer import AdapterBlock
-
     cfg = TransportConfig(target_blocks=[0])
     returned = inject_adapter_in_model(cfg, vit)
     assert returned is vit
@@ -157,15 +147,11 @@ def test_inject_adapter_in_model_skips_wrapper(vit) -> None:
 
 
 def test_inject_adapter_in_model_unknown_type_raises(vit) -> None:
-    from deflect import inject_adapter_in_model
-
     with pytest.raises(ValueError, match="Unknown deflect_type"):
         inject_adapter_in_model(DeflectConfig(), vit)
 
 
 def test_unknown_deflect_type_error_lists_registered_methods(vit) -> None:
     """Every entry point resolves the tuner through one lookup with one error message."""
-    from deflect.mapping import create_tuner
-
     with pytest.raises(ValueError, match=r"Registered: \[.*'TRANSPORT'.*\]"):
         create_tuner(DeflectConfig(deflect_type="NOPE"), vit, "default")

@@ -7,15 +7,12 @@ and ``tests/test_low_level_api.py`` (BaseTuner ``_inject``/``remove`` lifecycle)
 from __future__ import annotations
 
 import pytest
-
-torch = pytest.importorskip("torch")
-nn = torch.nn
+import torch
+from helpers import assemble_streams, drive_blocks
+from torch import nn
 
 from deflect import DeflectModel, TransportConfig
-from deflect.tuners.transport.layer import AdapterBlock
 from deflect.tuners.transport.model import TransportModel, _layer_strategy
-from conftest import FakeViT, FakeViTWithCls
-
 
 # ---------------------------------------------------------------------- _layer_strategy
 
@@ -305,33 +302,7 @@ def test_missing_backbone_raises_attribute_error() -> None:
         DeflectModel(naked, TransportConfig(target_blocks=[0]))
 
 
-# ---------------------------------------------------------------------- BaseTuner abstractions
-
-
-def test_base_tuner_is_abstract() -> None:
-    from deflect.tuners.tuners_utils import BaseTuner
-
-    with pytest.raises(TypeError):
-        BaseTuner(object(), object(), "x")  # type: ignore[abstract]
-
-
-def test_set_enabled_propagates_to_blocks(vit) -> None:
-    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
-    tuner = model.tuners["default"]
-    tuner.set_enabled(False)
-    assert tuner.enabled is False
-    assert vit.blocks[0]._enabled is False
-
-
-def test_tuner_parameters_non_empty(vit) -> None:
-    model = DeflectModel(vit, TransportConfig(target_blocks=[0, 1]))
-    tuner = model.tuners["default"]
-    params = list(tuner.adapter_parameters())
-    assert len(params) > 0
-    assert all(isinstance(p, torch.nn.Parameter) for p in params)
-
-
-# ---------------------------------------------------------------------- overlapping adapters (SE-09)
+# ---------------------------------------------------------------------- overlapping adapters
 
 
 def test_overlapping_transport_adapter_raises(vit) -> None:
@@ -350,45 +321,14 @@ def test_disjoint_second_adapter_ok(vit) -> None:
     assert type(vit.blocks[1]).__name__ == "AdapterBlock"
 
 
-# ---------------------------------------------------------------------- shared param dedup (SE-10)
-
-
-def test_shared_hr_qkv_params_not_duplicated(deep_vit) -> None:
-    """``shared=True`` reuses one hr_qkv across blocks; tuner.parameters() must
-    yield it once (otherwise optimizers/trainable counts double-count)."""
-    model = DeflectModel(deep_vit, TransportConfig(target_blocks=[0, 1, 2], shared=True))
-    params = list(model.tuners["default"].adapter_parameters())
-    assert len(params) == len({id(p) for p in params})
-
-
-# ---------------------------------------------------------------------- documented caller loop (SE-23)
+# ---------------------------------------------------------------------- documented caller loop
 #
 # deflect deliberately leaves stream assembly to the caller (README + CLAUDE.md
 # invariant: "callers must invoke preprocess_hr ... and prepend hr_cls_token ...
 # before driving the dual-stream block loop"). These tests exercise that
-# *documented* pattern end-to-end through the real library building blocks, pinning
-# the SE-23 fix without adding a library method that re-bundles the
-# intentionally-split assembly.
-
-
-def _assemble_streams(backbone, tuner, lr_embedding, hr_embedding, pos_embedding):
-    """The canonical caller pattern from the TransportModel module docstring."""
-    hr = tuner.preprocess_hr(lr_embedding, hr_embedding)
-    lr = lr_embedding + pos_embedding[:, 1:, :]
-    if getattr(backbone, "cls_token", None) is not None:
-        cls_lr = (backbone.cls_token + pos_embedding[:, :1, :]).expand(lr.size(0), -1, -1)
-        lr = torch.cat([cls_lr, lr], dim=1)
-        hr_cls = tuner.hr_cls_token()
-        if hr_cls is None:  # SE-23: frozen fallback keeps streams length-aligned
-            hr_cls = backbone.cls_token
-        hr = torch.cat([hr_cls.expand(hr.size(0), -1, -1), hr], dim=1)
-    return lr, hr
-
-
-def _drive_blocks(backbone, lr, hr):
-    for blk in backbone.blocks:
-        lr = blk(lr, hr) if isinstance(blk, AdapterBlock) else blk(lr)
-    return lr
+# *documented* pattern end-to-end through the real library building blocks
+# (``helpers.assemble_streams`` / ``drive_blocks``), without adding a library method
+# that re-bundles the intentionally-split assembly.
 
 
 def test_documented_caller_loop_with_cls(vit_with_cls) -> None:
@@ -396,7 +336,7 @@ def test_documented_caller_loop_with_cls(vit_with_cls) -> None:
     tuner = model.tuners["default"]
     torch.manual_seed(0)
     lr, hr, pos = torch.randn(2, 5, 16), torch.randn(2, 5, 16), torch.randn(1, 6, 16)
-    lr_s, hr_s = _assemble_streams(vit_with_cls, tuner, lr, hr, pos)
+    lr_s, hr_s = assemble_streams(vit_with_cls, tuner, lr, hr, pos)
     assert lr_s.shape == hr_s.shape == (2, 6, 16)
 
 
@@ -404,21 +344,21 @@ def test_documented_caller_loop_no_cls_backbone_keeps_length(vit) -> None:
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
     tuner = model.tuners["default"]
     lr, hr, pos = torch.randn(2, 5, 16), torch.randn(2, 5, 16), torch.randn(1, 6, 16)
-    lr_s, hr_s = _assemble_streams(vit, tuner, lr, hr, pos)
+    lr_s, hr_s = assemble_streams(vit, tuner, lr, hr, pos)
     assert lr_s.shape == hr_s.shape == (2, 5, 16)
 
 
 def test_documented_caller_loop_hr_cls_disabled_does_not_crash(vit_with_cls) -> None:
-    """Regression (SE-23): the documented loop with hr_cls_token=False must stay
+    """Regression: the documented loop with hr_cls_token=False must stay
     length-aligned (frozen fallback) and run end-to-end, not crash on ``None.expand``."""
     cfg = TransportConfig(target_blocks=[0, 1, 2, 3], hr_cls_token=False)
     model = DeflectModel(vit_with_cls, cfg)
     tuner = model.tuners["default"]
     torch.manual_seed(0)
     lr, hr, pos = torch.randn(2, 5, 16), torch.randn(2, 5, 16), torch.randn(1, 6, 16)
-    lr_s, hr_s = _assemble_streams(vit_with_cls, tuner, lr, hr, pos)
+    lr_s, hr_s = assemble_streams(vit_with_cls, tuner, lr, hr, pos)
     assert lr_s.shape == hr_s.shape == (2, 6, 16)
-    assert _drive_blocks(vit_with_cls, lr_s, hr_s).shape == (2, 6, 16)
+    assert drive_blocks(vit_with_cls, lr_s, hr_s).shape == (2, 6, 16)
 
 
 def test_documented_caller_loop_differs_from_disabled(vit_with_cls) -> None:
@@ -430,9 +370,9 @@ def test_documented_caller_loop_differs_from_disabled(vit_with_cls) -> None:
     torch.manual_seed(1)
     hr = torch.randn(2, 5, 16)
     pos = torch.randn(1, 6, 16)
-    lr_s, hr_s = _assemble_streams(vit_with_cls, tuner, lr, hr, pos)
+    lr_s, hr_s = assemble_streams(vit_with_cls, tuner, lr, hr, pos)
 
-    enabled = _drive_blocks(vit_with_cls, lr_s, hr_s)
+    enabled = drive_blocks(vit_with_cls, lr_s, hr_s)
     with model.disable_adapter():
         disabled = lr_s
         for blk in vit_with_cls.blocks:

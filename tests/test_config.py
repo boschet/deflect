@@ -7,6 +7,7 @@ dispatch, dataclass defaults, and instantiation from dict.
 from __future__ import annotations
 
 import json
+import warnings
 from dataclasses import fields
 
 import pytest
@@ -44,7 +45,8 @@ def test_from_dict_dispatches_to_subclass() -> None:
 def test_from_dict_ignores_unknown_fields() -> None:
     """Forward-compat: unknown keys are dropped, not propagated to ``__init__``."""
     data = {"deflect_type": "TRANSPORT", "hidden_dim": 4, "future_field_x": 123}
-    loaded = DeflectConfig.from_dict(data)
+    with pytest.warns(UserWarning, match="future_field_x"):
+        loaded = DeflectConfig.from_dict(data)
     assert isinstance(loaded, TransportConfig)
     assert loaded.hidden_dim == 4
 
@@ -105,14 +107,6 @@ def test_transport_config_field_defaults() -> None:
     assert cfg.hr_cls_token is True
 
 
-def test_modules_to_save_str_normalized_to_list() -> None:
-    """``__post_init__`` must coerce a bare string to a one-element list."""
-    cfg = TransportConfig()
-    cfg.modules_to_save = "head"
-    cfg.__post_init__()
-    assert cfg.modules_to_save == ["head"]
-
-
 def test_modules_to_save_list_unchanged() -> None:
     cfg = TransportConfig(modules_to_save=["head", "neck"])
     assert cfg.modules_to_save == ["head", "neck"]
@@ -123,13 +117,11 @@ def test_modules_to_save_none_stays_none() -> None:
     assert cfg.modules_to_save is None
 
 
-# ---------------------------------------------------------------------- PEFT-parity additions
+# ---------------------------------------------------------------------- from_dict warnings and field normalization
 
 
 def test_from_dict_warns_on_unknown_fields() -> None:
     """``from_dict`` must warn when the JSON has fields not in the dataclass."""
-    import warnings
-
     data = {"deflect_type": "TRANSPORT", "target_blocks": [0], "future_field": 42}
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")

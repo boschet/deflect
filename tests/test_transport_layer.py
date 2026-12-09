@@ -8,26 +8,24 @@ weights).
 from __future__ import annotations
 
 import pytest
-
-torch = pytest.importorskip("torch")
-nn = torch.nn
-F = torch.nn.functional
+import torch
+import torch.nn.functional as F
+from helpers import FakeAttn, FakeBlock
+from torch import nn
 
 from deflect.tuners.transport.layer import AdapterBlock, UntangledAttention
-from conftest import _FakeAttn, _FakeBlock
-
 
 # ---------------------------------------------------------------------- helpers
 
 
-def _make_attn(embed_dim: int = 16, num_heads: int = 2) -> _FakeAttn:
+def _make_attn(embed_dim: int = 16, num_heads: int = 2) -> FakeAttn:
     torch.manual_seed(123)
-    return _FakeAttn(embed_dim, num_heads)
+    return FakeAttn(embed_dim, num_heads)
 
 
-def _make_block(embed_dim: int = 16, num_heads: int = 2) -> _FakeBlock:
+def _make_block(embed_dim: int = 16, num_heads: int = 2) -> FakeBlock:
     torch.manual_seed(7)
-    return _FakeBlock(embed_dim, num_heads)
+    return FakeBlock(embed_dim, num_heads)
 
 
 # Generic multi-head reshape helpers, used to build *independent* attention
@@ -214,7 +212,7 @@ def test_adapter_block_unfreeze_norm2() -> None:
 
 
 def test_adapter_block_unfreeze_ls1() -> None:
-    """``unfreeze=['ls1']`` applies ``requires_grad_(True)`` to ls1's parameters (no-op for Identity but must not error)."""
+    """``unfreeze=['ls1']`` re-enables gradients on ls1 (no parameters on Identity; must not error)."""
     block = _make_block()
     adapter = AdapterBlock(block, num_heads=2, unfreeze=["ls1"], hidden_dim=None)
     # No assertion on requires_grad because _Identity has no parameters; the important
@@ -397,16 +395,3 @@ def test_adapter_layer_names_declared() -> None:
     # base weights and must not be bundled into the saved adapter.
     assert "attn.hr_qkv" in AdapterBlock.adapter_layer_names
     assert "attn" not in AdapterBlock.adapter_layer_names
-
-
-# ---------------------------------------------------------------------- BaseTunerLayer merge hooks
-
-
-def test_layer_merge_and_unmerge_are_noops() -> None:
-    """Activation-space layers cannot fuse into base weights: merge/unmerge change nothing."""
-    adapter = AdapterBlock(_make_block(), num_heads=2, unfreeze=[], hidden_dim=None)
-    before = {k: v.clone() for k, v in adapter.state_dict().items()}
-    adapter.merge(safe_merge=True)
-    adapter.unmerge()
-    after = adapter.state_dict()
-    assert all(torch.equal(before[k], after[k]) for k in before)

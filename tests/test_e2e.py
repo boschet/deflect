@@ -25,8 +25,9 @@ import importlib.util
 
 import pytest
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from helpers import StochasticDropPath, assemble_streams, drive_blocks
+from torch import nn
 
 from deflect import DeflectModel, TransportConfig, get_deflect_model_state_dict
 from deflect.tuners.transport.layer import AdapterBlock
@@ -39,21 +40,6 @@ _INVARIANT_ATOL = 1e-5  # Eq 12 per-token magnitude invariant
 
 
 # Backbone: a real timm ViT when available, else a constructed realistic ViT.
-
-
-class _DropPath(nn.Module):
-    """Per-sample stochastic depth, mirroring timm's ``DropPath`` semantics."""
-
-    def __init__(self, drop_prob: float) -> None:
-        super().__init__()
-        self.drop_prob = drop_prob
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.drop_prob == 0.0 or not self.training:
-            return x
-        keep = 1.0 - self.drop_prob
-        mask = x.new_empty((x.shape[0],) + (1,) * (x.ndim - 1)).bernoulli_(keep)
-        return x * mask / keep
 
 
 class _Attention(nn.Module):
@@ -92,11 +78,11 @@ class _Block(nn.Module):
         self.norm1 = nn.LayerNorm(dim)
         self.attn = _Attention(dim, num_heads)
         self.ls1 = nn.Identity()
-        self.drop_path1 = _DropPath(drop_path) if drop_path > 0 else nn.Identity()
+        self.drop_path1 = StochasticDropPath(drop_path) if drop_path > 0 else nn.Identity()
         self.norm2 = nn.LayerNorm(dim)
         self.mlp = _Mlp(dim)
         self.ls2 = nn.Identity()
-        self.drop_path2 = _DropPath(drop_path) if drop_path > 0 else nn.Identity()
+        self.drop_path2 = StochasticDropPath(drop_path) if drop_path > 0 else nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.drop_path1(self.ls1(self.attn(self.norm1(x))))
@@ -174,31 +160,9 @@ def _embeddings(backbone: nn.Module, batch: int = 2, seed: int = 0):
     return lr, hr, backbone.pos_embed
 
 
-# The canonical caller loop (from TransportModel's module docstring).
-
-
-def _assemble_streams(backbone, tuner, lr_embedding, hr_embedding, pos_embedding):
-    hr = tuner.preprocess_hr(lr_embedding, hr_embedding)
-    lr = lr_embedding + pos_embedding[:, 1:, :]
-    if getattr(backbone, "cls_token", None) is not None:
-        cls_lr = (backbone.cls_token + pos_embedding[:, :1, :]).expand(lr.size(0), -1, -1)
-        lr = torch.cat([cls_lr, lr], dim=1)
-        hr_cls = tuner.hr_cls_token()
-        if hr_cls is None:  # frozen fallback keeps the two streams length-aligned
-            hr_cls = backbone.cls_token
-        hr = torch.cat([hr_cls.expand(hr.size(0), -1, -1), hr], dim=1)
-    return lr, hr
-
-
-def _drive_blocks(backbone, lr, hr):
-    for blk in backbone.blocks:
-        lr = blk(lr, hr) if isinstance(blk, AdapterBlock) else blk(lr)
-    return lr
-
-
 def _dual_stream_output(backbone, tuner, lr_e, hr_e, pos):
-    lr, hr = _assemble_streams(backbone, tuner, lr_e, hr_e, pos)
-    return backbone.norm(_drive_blocks(backbone, lr, hr))
+    lr, hr = assemble_streams(backbone, tuner, lr_e, hr_e, pos)
+    return backbone.norm(drive_blocks(backbone, lr, hr))
 
 
 def _trainable(model):
@@ -393,7 +357,9 @@ def test_saved_state_contains_only_adapter_weights() -> None:
     for k in sd:
         assert "lr_qkv" not in k, f"frozen base copy leaked into checkpoint: {k}"
         assert ".proj." not in k, f"frozen base copy leaked into checkpoint: {k}"
-        assert "norm1" not in k and "norm2" not in k and "mlp" not in k, f"frozen base copy leaked: {k}"
+        assert "norm1" not in k, f"frozen base copy leaked: {k}"
+        assert "norm2" not in k, f"frozen base copy leaked: {k}"
+        assert "mlp" not in k, f"frozen base copy leaked: {k}"
 
 
 # Lifecycle scenario 6: merge refusal / unload
@@ -603,7 +569,7 @@ def test_disabled_block_reproduces_base_block_bit_for_bit() -> None:
     assert torch.equal(got, reference_block(x))
 
 
-# KNOWN GAPS -- regression-pinned discovered findings (reported, not papered).
+# Regressions this suite found on a real backbone (both fixed; pinned here).
 
 
 @pytest.mark.skipif(not _HAS_TIMM, reason="needs a real timm ViT")
@@ -613,8 +579,7 @@ def test_timm_vit_wraps_via_block_num_heads() -> None:
     timm keeps the head count per block (``block.attn.num_heads``), not at the
     model level; ``TransportModel._inject`` reads it from the block — the same
     place ``UntangledAttention`` reads ``embed_dim`` from — so wrapping a stock
-    timm ViT just works. (Previously this raised ``AttributeError`` on the
-    missing ``model.num_heads``.)
+    timm ViT just works, with no model-level ``num_heads``.
     """
     import timm
 
@@ -631,8 +596,7 @@ def test_modules_to_save_persisted_and_reloaded(tmp_path) -> None:
 
     A base submodule named in ``modules_to_save`` is unfrozen, persisted under
     ``<adapter>.modules_to_save.<module>.<param>`` keys, and restored on reload —
-    matching PEFT, which also persists modules_to_save. (Previously the trained
-    weights were silently dropped from the checkpoint.)
+    matching PEFT, which also persists modules_to_save.
     """
     backbone = _make_backbone()
     model = DeflectModel(backbone, TransportConfig(target_blocks=[0], modules_to_save=["blocks.5"]))

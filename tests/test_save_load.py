@@ -12,10 +12,10 @@ import json
 import sys
 
 import pytest
+import torch
+from helpers import FakeViT
 
-torch = pytest.importorskip("torch")
-
-from deflect import DeflectConfig, DeflectModel, TransportConfig
+from deflect import DeflectConfig, DeflectModel, DeflectModelForDetection, TransportConfig
 from deflect.utils.save_and_load import (
     SAFETENSORS_WEIGHTS_NAME,
     WEIGHTS_NAME,
@@ -24,7 +24,6 @@ from deflect.utils.save_and_load import (
     load_deflect_weights,
     set_deflect_model_state_dict,
 )
-from conftest import FakeViT
 
 HAS_SAFETENSORS = importlib.util.find_spec("safetensors") is not None
 
@@ -268,16 +267,12 @@ def test_saved_as_old_loads_under_new_name(tmp_path) -> None:
         assert torch.allclose(fresh_sd[renamed], v)
 
 
-# ---------------------------------------------------------------------- unfreeze save/load (PEFT-parity fix #2)
+# ---------------------------------------------------------------------- unfreeze save/load
 
 
 def test_unfrozen_norm2_survives_save_load_round_trip(tmp_path) -> None:
-    """``unfreeze=['norm2']`` makes norm2 trainable; its weights must round-trip.
-
-    Regression test: prior to the fix, ``_filter_adapter_state`` filtered by
-    ``adapter_layer_names = ('attn',)`` only, silently dropping trained norm2
-    weights from the saved state dict.
-    """
+    """``unfreeze=['norm2']`` makes norm2 trainable; its weights are saved with the
+    adapter and restored on load."""
     torch.manual_seed(0)
     base = FakeViT()
     cfg = TransportConfig(target_blocks=[0], unfreeze=["norm2"])
@@ -296,17 +291,17 @@ def test_unfrozen_norm2_survives_save_load_round_trip(tmp_path) -> None:
 
     torch.manual_seed(0)
     fresh = FakeViT()
-    reloaded = DeflectModel.from_pretrained(fresh, tmp_path, adapter_name="default", is_trainable=True)
+    DeflectModel.from_pretrained(fresh, tmp_path, adapter_name="default", is_trainable=True)
     fresh_blk = fresh.blocks[0].base_layer
     assert torch.allclose(fresh_blk.norm2.weight, blk.norm2.weight)
     assert torch.allclose(fresh_blk.norm2.bias, blk.norm2.bias)
 
 
-# ---------------------------------------------------------------------- adapter-scoped weights (SE-06)
+# ---------------------------------------------------------------------- adapter-scoped weights
 
 
 def test_saved_state_excludes_frozen_base_attention(vit) -> None:
-    """Regression (SE-06): saved adapter weights are HR-QKV-scoped. The frozen
+    """Regression: saved adapter weights are HR-QKV-scoped. The frozen
     ``lr_qkv``/``proj`` copies of the base attention must NOT be bundled in — they
     are redundant and would clobber a different base model on load."""
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
@@ -316,11 +311,11 @@ def test_saved_state_excludes_frozen_base_attention(vit) -> None:
     assert any("hr_qkv" in k for k in sd)
 
 
-# ---------------------------------------------------------------------- full-model state_dict extraction (SE-24)
+# ---------------------------------------------------------------------- full-model state_dict extraction
 
 
 def test_get_state_dict_extracts_from_full_model_state_dict(vit_with_cls) -> None:
-    """Regression (SE-24): passing a real ``model.state_dict()`` extracts the
+    """Regression: passing a real ``model.state_dict()`` extracts the
     adapter params (previously silently returned ``{}``). Covers all key kinds:
     in-tree adapter block, off-tree T_map, and off-tree hr_cls."""
     model = DeflectModel(
@@ -335,13 +330,11 @@ def test_get_state_dict_extracts_from_full_model_state_dict(vit_with_cls) -> Non
         torch.testing.assert_close(from_full[k], own[k])
 
 
-# ---------------------------------------------------------------------- from_pretrained task dispatch (SE-22)
+# ---------------------------------------------------------------------- from_pretrained task dispatch
 
 
 def test_from_pretrained_dispatches_on_task_type(tmp_path) -> None:
-    """Regression (SE-22): from_pretrained must honor the saved config's task_type."""
-    from deflect.deflect_model import DeflectModelForDetection
-
+    """Regression: from_pretrained must honor the saved config's task_type."""
     torch.manual_seed(0)
     base = FakeViT()
     DeflectModel(base, TransportConfig(target_blocks=[0], task_type="DETECTION")).save_pretrained(tmp_path)
@@ -371,7 +364,7 @@ def test_loading_without_modules_to_save_keys_leaves_those_modules_untouched(vit
 
 
 def test_from_pretrained_unknown_deflect_type_raises_value_error(tmp_path) -> None:
-    """Regression (DF-A06): an unregistered saved type raises the registry's clear
+    """Regression: an unregistered saved type raises the registry's clear
     ``ValueError`` instead of a bare ``KeyError`` from a direct dict lookup."""
     sub = tmp_path / "default"
     sub.mkdir()
@@ -459,7 +452,7 @@ def test_multi_adapter_round_trip(tmp_path, safe_serialization) -> None:
 
 @pytest.mark.parametrize("safe_serialization", [True, False])
 def test_shared_adapter_round_trips_and_stays_tied(tmp_path, safe_serialization) -> None:
-    """Regression (DF-A01): safetensors refused the tied ``hr_qkv`` tensors, so a
+    """Regression: safetensors refused the tied ``hr_qkv`` tensors, so a
     ``shared=True`` adapter could not be saved with the default format."""
     torch.manual_seed(0)
     model = DeflectModel(FakeViT(), TransportConfig(target_blocks=[0, 1, 2], shared=True))

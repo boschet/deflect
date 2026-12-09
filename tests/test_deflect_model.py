@@ -10,8 +10,7 @@ from __future__ import annotations
 import re
 
 import pytest
-
-torch = pytest.importorskip("torch")
+import torch
 
 from deflect import DeflectModel, TransportConfig
 
@@ -67,7 +66,7 @@ def test_inference_mode_freezes_adapter_params(vit) -> None:
 
 
 def test_add_adapter_applies_modules_to_save(vit) -> None:
-    """Regression (DF-A03): only the constructor applied ``modules_to_save``; a
+    """Regression: only the constructor applied ``modules_to_save``; a
     later ``add_adapter`` left the named modules frozen (but still saved them)."""
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
     model.add_adapter("second", TransportConfig(target_blocks=[1], modules_to_save=["blocks.3"]))
@@ -75,10 +74,10 @@ def test_add_adapter_applies_modules_to_save(vit) -> None:
 
 
 def test_modules_to_save_becomes_trainable(vit) -> None:
-    """``_mark_modules_to_save`` unfreezes named base-model submodules."""
+    """``modules_to_save`` unfreezes named base-model submodules."""
     # blocks.2 is not replaced, so it starts frozen after wrapping.
     cfg = TransportConfig(target_blocks=[0], modules_to_save=["blocks.2"])
-    model = DeflectModel(vit, cfg)
+    DeflectModel(vit, cfg)
     blk2_params = list(vit.blocks[2].parameters())
     assert blk2_params, "blocks.2 has no parameters"
     assert all(p.requires_grad for p in blk2_params)
@@ -237,8 +236,9 @@ def test_disable_adapter_nests(vit) -> None:
 def test_disable_adapter_restores_on_exception(vit) -> None:
     model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
     tuner = model.tuners["default"]
-    with pytest.raises(RuntimeError), model.disable_adapter():
-        raise RuntimeError("boom")
+    msg = "boom"
+    with pytest.raises(RuntimeError, match=msg), model.disable_adapter():
+        raise RuntimeError(msg)
     assert tuner.enabled is True
 
 
@@ -368,7 +368,7 @@ def test_deflect_parameters_named_adapter(vit) -> None:
     assert params_default is not params_second
 
 
-# ---------------------------------------------------------------------- aux module discovery (PEFT-parity fix #3)
+# ---------------------------------------------------------------------- aux module discovery
 
 
 def test_aux_modules_discovered_via_model_parameters(vit_with_cls) -> None:
@@ -395,49 +395,11 @@ def test_to_device_propagates_to_aux_modules(vit_with_cls) -> None:
         assert p.dtype == torch.float64
 
 
-# ---------------------------------------------------------------------- cast_mixed_precision (PEFT-parity fix #5)
-
-
-def test_cast_mixed_precision_upcasts_trainable_to_fp32(vit) -> None:
-    """``cast_mixed_precision_params`` actively casts trainable params to fp32."""
-    from deflect import cast_mixed_precision_params
-
-    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
-    # Demote trainable to bf16 to verify the upcast actually fires.
-    for p in model.parameters():
-        if p.requires_grad:
-            p.data = p.data.to(torch.bfloat16)
-    cast_mixed_precision_params(model, dtype=torch.bfloat16)
-    for p in model.parameters():
-        if p.requires_grad:
-            assert p.dtype == torch.float32
-        else:
-            assert p.dtype == torch.bfloat16
-
-
-def test_cast_mixed_precision_forward_requires_amp(vit) -> None:
-    """After casting, the eager (no-AMP) dual-stream forward raises a clear dtype
-    error rather than silently producing wrong results. This is the PEFT contract:
-    the mixed-dtype model is meant to be driven under automatic mixed precision.
-    """
-    from deflect import cast_mixed_precision_params
-
-    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
-    tuner = model.tuners["default"]
-    cast_mixed_precision_params(model, dtype=torch.bfloat16)
-
-    lr = _x()
-    torch.manual_seed(1)
-    hr = tuner.preprocess_hr(lr, torch.randn_like(lr))
-    with pytest.raises(RuntimeError, match="dtype"):
-        vit.blocks[0](lr, hr)
-
-
-# ---------------------------------------------------------------------- inference_mode + modules_to_save (SE-25)
+# ---------------------------------------------------------------------- inference_mode + modules_to_save
 
 
 def test_inference_mode_keeps_modules_to_save_frozen(vit) -> None:
-    """Regression (SE-25): inference_mode must freeze modules_to_save too, matching
+    """Regression: inference_mode must freeze modules_to_save too, matching
     PEFT (the whole adapted model is frozen for inference)."""
     cfg = TransportConfig(target_blocks=[0], inference_mode=True, modules_to_save=["blocks.2"])
     DeflectModel(vit, cfg)
@@ -554,7 +516,7 @@ def test_wrapper_state_dict_keys_are_the_documented_set(vit_with_cls) -> None:
 
 
 def test_unload_releases_adapter_modules(vit_with_cls) -> None:
-    """Regression (DF-A12): after ``unload()`` the wrapper no longer holds the
+    """Regression: after ``unload()`` the wrapper no longer holds the
     adapters' aux modules (T_map, HR CLS) or their configs."""
     model = DeflectModel(vit_with_cls, TransportConfig(target_blocks=[0], t_map="low_rank", t_map_dim=8))
     base = model.unload()

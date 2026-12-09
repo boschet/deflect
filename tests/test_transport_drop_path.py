@@ -1,6 +1,6 @@
 """Regression tests for the Eq. 12 deflection under real stochastic depth.
 
-The shared ``_FakeBlock`` fixture wires ``drop_path1`` to ``Identity`` (so the
+The shared ``FakeBlock`` double wires ``drop_path1`` to ``Identity`` (so the
 rest of the suite stays deterministic), which means the renormalization path in
 ``AdapterBlock.forward_displacement`` is never exercised with an *active* drop
 path. This file injects a real per-sample stochastic-depth module to cover the
@@ -15,36 +15,10 @@ runs the rescale before a single shared ``drop_path1``.
 
 from __future__ import annotations
 
-import pytest
-
-torch = pytest.importorskip("torch")
-nn = torch.nn
+import torch
+from helpers import FakeBlock, StochasticDropPath
 
 from deflect.tuners.transport.layer import AdapterBlock
-from conftest import _FakeBlock
-
-
-class _StochasticDropPath(nn.Module):
-    """Per-sample stochastic depth mirroring timm's ``DropPath``.
-
-    timm is not installed in the test environment, so we reproduce its semantics:
-    in training, drop whole samples with probability ``drop_prob`` using a dim-0
-    mask and scale the survivors by ``1/keep_prob``; in eval, act as identity.
-    Drawing a *fresh* mask per call is exactly what made the two-mask bug appear.
-    """
-
-    def __init__(self, drop_prob: float) -> None:
-        super().__init__()
-        self.drop_prob = drop_prob
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.drop_prob == 0.0 or not self.training:
-            return x
-        keep_prob = 1.0 - self.drop_prob
-        mask_shape = (x.shape[0],) + (1,) * (x.ndim - 1)
-        mask = x.new_empty(mask_shape).bernoulli_(keep_prob)
-        return x * mask / keep_prob
-
 
 DROP_PROB = 0.5
 KEEP_PROB = 1.0 - DROP_PROB
@@ -54,8 +28,8 @@ BATCH, TOKENS, EMBED, HEADS = 8, 5, 16, 2
 def _adapter_with_drop_path(drop_prob: float = DROP_PROB) -> AdapterBlock:
     """An ``AdapterBlock`` whose pretrained ``drop_path1`` actually drops samples."""
     torch.manual_seed(7)
-    block = _FakeBlock(EMBED, HEADS)
-    block.drop_path1 = _StochasticDropPath(drop_prob)
+    block = FakeBlock(EMBED, HEADS)
+    block.drop_path1 = StochasticDropPath(drop_prob)
     return AdapterBlock(block, num_heads=HEADS, unfreeze=[], hidden_dim=None)
 
 
