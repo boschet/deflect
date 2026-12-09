@@ -17,7 +17,7 @@ classifiers = [
 ]
 
 dependencies = [
-  "torch>=2.9",  # lowest version verified to have nn.Module.set_submodule (swaps adapter layers in)
+  "torch>=2.9",  # lowest version checked to have nn.Module.set_submodule (swaps adapter layers in); older may work
 ]
 
 [project.optional-dependencies]

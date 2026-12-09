@@ -165,9 +165,16 @@ class DeflectModel(nn.Module):
         modules sit frozen under ``<block>.base_layer``), so an entry naming it,
         lying inside it or containing it would train or save it a second way.
         Every adapter's entries are checked against every adapted block, so an
-        adapter cannot break another's. Mirrors PEFT, which raises ``ValueError``
-        for targets "not found in the base model" and for ``modules_to_save``
-        matches inside a tuner layer.
+        adapter cannot break another's.
+
+        Deliberately stricter than PEFT: PEFT matches ``modules_to_save`` by name
+        suffix, skips names that match nothing, and raises only when a match sits
+        directly inside a tuner layer (an adapter-name collision). deflect matches
+        exact paths and refuses every overlap and every unmatched name. Only the
+        exception type and wording are PEFT's: ``ValueError``, "not found in the
+        base model. Please check ... and try again" (``BaseTuner.inject_adapter``
+        for ``target_modules``) and "almost certainly not the intended behavior"
+        (``peft.utils.other._set_trainable``).
         """
         paths = {path for path, _ in self.base_model.named_modules()}
         problems = [
