@@ -506,3 +506,14 @@ def test_missing_modules_to_save_keys_are_reported(vit) -> None:
         "default.modules_to_save.blocks.2.norm1.bias",
         "default.modules_to_save.blocks.2.norm1.weight",
     ]
+
+
+# ---------------------------------------------------------------------- what is saved
+
+
+def test_hand_unfrozen_pretrained_submodules_are_not_saved(vit) -> None:
+    """The saved set comes from the config (``unfreeze``, ``modules_to_save``), not
+    from live ``requires_grad``: a pretrained submodule unfrozen by hand is not saved."""
+    model = DeflectModel(vit, TransportConfig(target_blocks=[0]))
+    vit.blocks[0].base_layer.norm1.requires_grad_(True)
+    assert not any("norm1" in k for k in get_deflect_model_state_dict(model))
