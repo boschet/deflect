@@ -96,6 +96,7 @@ contract; real checkpoints still need to match that layout or be shimmed before 
 
 ```bash
 pytest tests/    # 265 tests
+pre-commit install && pre-commit run --all-files   # same hooks as mlcore and hamms
 ```
 
 Most of the suite uses synthetic ViT and detector fixtures that match the required block layout, so it
@@ -111,13 +112,13 @@ preprocessing.
 
 ## Scope
 
-| In scope                                              | Out of scope                                  |
-| ---                                                   | ---                                           |
-| `TRANSPORT` tuner (the DEFLECT method)                | HF `Trainer` (use Lightning)                  |
-| DINOv2 / timm-style ViT block layouts                 | HF Hub `push_to_hub` / hub-id `from_pretrained` |
-| Custom detectors exposing `model.backbone.blocks`     | `AutoPeftModel*` family                       |
-| Multi-adapter, save/load, unload hooks                | Bitsandbytes / quantisation                   |
-| `BaseTuner` / `BaseTunerLayer` extension points       | Diffusers, mixed models                       |
+| In scope                                          | Out of scope                                    |
+| ------------------------------------------------- | ----------------------------------------------- |
+| `TRANSPORT` tuner (the DEFLECT method)            | HF `Trainer` (use Lightning)                    |
+| DINOv2 / timm-style ViT block layouts             | HF Hub `push_to_hub` / hub-id `from_pretrained` |
+| Custom detectors exposing `model.backbone.blocks` | `AutoPeftModel*` family                         |
+| Multi-adapter, save/load, unload hooks            | Bitsandbytes / quantisation                     |
+| `BaseTuner` / `BaseTunerLayer` extension points   | Diffusers, mixed models                         |
 
 The PEFT-shaped lifecycle exists for familiarity, but `TRANSPORT` is an activation-space tuner:
 `merge_adapter()` is a no-op rather than true weight fusion, and overlapping adapters on the same
@@ -128,11 +129,11 @@ blocks should be treated as unsupported integration work.
 Differs from PEFT so a deflect adapter and a peft adapter can coexist in the
 same directory:
 
-| PEFT                          | deflect                       |
-| ---                           | ---                           |
-| `adapter_config.json`         | `deflect_config.json`         |
-| `adapter_model.safetensors`   | `deflect_model.safetensors`   |
-| `adapter_model.bin`           | `deflect_model.bin`           |
+| PEFT                        | deflect                     |
+| --------------------------- | --------------------------- |
+| `adapter_config.json`       | `deflect_config.json`       |
+| `adapter_model.safetensors` | `deflect_model.safetensors` |
+| `adapter_model.bin`         | `deflect_model.bin`         |
 
 Adapter weights are saved per adapter subdirectory. Safetensors is used when available; otherwise the
 package falls back to PyTorch `.bin` files.
@@ -147,13 +148,13 @@ table below.
 
 Adapter checkpoint keys (`deflect_model.safetensors` / `.bin`), for an adapter named `default`:
 
-| 0.1.x                                    | 0.2.0                                                    |
-| ---                                      | ---                                                      |
-| `default.block_<i>.attn.hr_qkv.<param>`  | `default.layers.<block path>.attn.hr_qkv.<param>`        |
+| 0.1.x                                                    | 0.2.0                                                            |
+| -------------------------------------------------------- | ---------------------------------------------------------------- |
+| `default.block_<i>.attn.hr_qkv.<param>`                  | `default.layers.<block path>.attn.hr_qkv.<param>`                |
 | `default.block_<i>.<norm2/ls1/ls2>.<param>` (`unfreeze`) | `default.layers.<block path>.base_layer.<norm2/ls1/ls2>.<param>` |
-| `default.t_map.<param>`                  | `default.aux.t_map.<param>`                              |
-| `default.hr_cls.hr_cls_token`            | `default.aux.hr_cls.hr_cls_token`                        |
-| `default.modules_to_save.<module>.<param>` | unchanged                                              |
+| `default.t_map.<param>`                                  | `default.aux.t_map.<param>`                                      |
+| `default.hr_cls.hr_cls_token`                            | `default.aux.hr_cls.hr_cls_token`                                |
+| `default.modules_to_save.<module>.<param>`               | unchanged                                                        |
 
 `<block path>` is the block's path in the base model, e.g. `blocks.0` or `backbone.blocks.0`.
 
@@ -172,8 +173,8 @@ Other changes:
   adapter stayed trainable. Also as in PEFT, `add_adapter` re-applies this with the new config's
   `inference_mode`, so adding a trainable adapter makes an active adapter loaded with
   `from_pretrained(..., is_trainable=False)` trainable again (as does `set_adapter(name)`); pass
-  `inference_mode=True` to `set_adapter` to freeze it again. Deleting the last active adapter activates the first remaining one by name,
-  with a warning.
+  `inference_mode=True` to `set_adapter` to freeze it again. Deleting the last active adapter
+  activates the first remaining one by name, with a warning.
 - `unload()` leaves the wrapper without adapters.
 - `DeflectModel._tuners` is replaced by the public `DeflectModel.tuners`. `BaseTuner` is an `nn.Module`:
   `_inject(model)` and `remove(model)` take the base model, `parameters()` is now `nn.Module`'s (the

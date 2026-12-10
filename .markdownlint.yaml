@@ -1,0 +1,39 @@
+# Markdownlint configuration
+# Based on: https://github.com/DavidAnson/markdownlint/blob/main/schema/.markdownlint.yaml
+# And common project practices
+
+# Line length - set to 120 characters (matches code formatting)
+MD013:
+  line_length: 120
+  code_blocks: false  # Don't check line length in code blocks
+  tables: false       # Don't check line length in tables
+  headings: false     # Don't check line length in headings
+
+# Allow multiple headings with the same content (common in READMEs)
+MD024:
+  siblings_only: true
+
+# Allow inline HTML (needed for badges, custom formatting)
+MD033:
+  allowed_elements: ["img", "br", "sup", "sub", "details", "summary"]
+
+# Allow bare URLs (useful for quick references)
+MD034: false
+
+# Allow emphasis used instead of header (for **bold** sections)
+MD036: false
+
+# Allow trailing punctuation in headers (useful for questions, etc.)
+# The punctuation property defines what characters to flag - empty means allow all
+MD026:
+  punctuation: ".,;:"  # Still flag periods, commas, semicolons, colons but allow ! and ?
+
+# Ordered list item prefix - allow any consistent style
+MD029:
+  style: "ordered"
+
+# Allow first line in file to be anything (not requiring H1)
+MD041: false
+
+# Allow unused link/image reference definitions (useful for comprehensive reference lists)
+MD053: false

@@ -1,0 +1,77 @@
+repos:
+  # General hooks
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-added-large-files
+        args: ["--maxkb=1000"]
+      - id: detect-private-key
+      - id: check-case-conflict
+      - id: check-executables-have-shebangs
+      - id: check-merge-conflict
+      - id: check-symlinks
+      - id: mixed-line-ending
+      - id: requirements-txt-fixer
+      - id: debug-statements
+      - id: no-commit-to-branch
+        args: ["--branch", "main", "--branch", "master"]
+
+  # Prevent secrets from being committed
+  - repo: https://github.com/Yelp/detect-secrets
+    rev: v1.5.0
+    hooks:
+      - id: detect-secrets
+
+  # Strip notebook outputs
+  - repo: https://github.com/kynan/nbstripout
+    rev: 0.8.2
+    hooks:
+      - id: nbstripout
+
+  # Python linting/formatting (ruff), pinned to the latest release (also what the
+  # unpinned `ruff` dev-dep resolves to). Bump with `pre-commit autoupdate`.
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.15.22
+    hooks:
+      - id: ruff-check
+      - id: ruff-format
+
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: v1.16.1
+    hooks:
+      # Non-strict check — informational, run on demand:
+      #   pre-commit run mypy --hook-stage manual
+      - id: mypy
+        args: [--ignore-missing-imports]
+        additional_dependencies: [types-PyYAML, types-tabulate, pytest-mypy]
+        stages: [manual]
+      # Strict check - run with: pre-commit run mypy-strict --hook-stage manual
+      - id: mypy
+        alias: mypy-strict
+        args: [--strict, --ignore-missing-imports]
+        additional_dependencies: [types-PyYAML, types-tabulate, pytest-mypy]
+        stages: [manual]
+
+  # Type checking (ty, Astral) — informational, run on demand:
+  #   pre-commit run ty --hook-stage manual
+  - repo: https://github.com/astral-sh/ty-pre-commit
+    rev: v0.0.60
+    hooks:
+      - id: ty
+        stages: [manual]
+
+  # Markdown linting
+  - repo: https://github.com/igorshubovych/markdownlint-cli
+    rev: v0.46.0
+    hooks:
+      - id: markdownlint
+        args: ["--config", ".markdownlint.yaml"]
+
+  # Shell script linting
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.11.0.1
+    hooks:
+      - id: shellcheck
