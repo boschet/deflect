@@ -22,7 +22,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
-from ..constants import ADAPTER_SECTIONS, MODULES_TO_SAVE, SAFETENSORS_WEIGHTS_NAME, WEIGHTS_NAME
+from deflect.constants import ADAPTER_SECTIONS, MODULES_TO_SAVE, SAFETENSORS_WEIGHTS_NAME, WEIGHTS_NAME
+
 from .other import modules_to_save
 
 if TYPE_CHECKING:
@@ -30,7 +31,7 @@ if TYPE_CHECKING:
 
     from torch import nn
 
-    from ..deflect_model import DeflectModel
+    from deflect.deflect_model import DeflectModel
 
 
 class _IncompatibleKeys(NamedTuple):
@@ -131,7 +132,7 @@ def save_deflect_weights(
     save_directory.mkdir(parents=True, exist_ok=True)
     if safe_serialization:
         try:
-            from safetensors.torch import save_file
+            from safetensors.torch import save_file  # noqa: PLC0415 - optional dependency
         except ImportError:
             pass
         else:
@@ -146,7 +147,7 @@ def load_deflect_weights(model: DeflectModel, path: str | Path, adapter_name: st
     safetensors_path = path / SAFETENSORS_WEIGHTS_NAME
     pt_path = path / WEIGHTS_NAME
     if safetensors_path.exists():
-        from safetensors.torch import load_file
+        from safetensors.torch import load_file  # noqa: PLC0415 - optional dependency
 
         sd = load_file(str(safetensors_path))
     elif pt_path.exists():

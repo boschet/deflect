@@ -112,7 +112,7 @@ class DeflectConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DeflectConfig:
-        from .mapping import DEFLECT_TYPE_TO_CONFIG_MAPPING
+        from .mapping import DEFLECT_TYPE_TO_CONFIG_MAPPING  # noqa: PLC0415 - mapping imports config (cycle)
 
         deflect_type = data.get("deflect_type")
         target_cls = DEFLECT_TYPE_TO_CONFIG_MAPPING.get(deflect_type, cls)

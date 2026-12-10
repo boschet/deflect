@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from ...config import DeflectConfig
-from ...constants import DeflectType
+from deflect.config import DeflectConfig
+from deflect.constants import DeflectType
 
 
 @dataclass

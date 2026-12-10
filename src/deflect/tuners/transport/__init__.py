@@ -7,8 +7,9 @@ Embedding Deflection" (arXiv:2503.09493).
 Self-registers on import so ``get_deflect_model`` can dispatch to it.
 """
 
-from ...constants import DeflectType
-from ...mapping import register_deflect_method
+from deflect.constants import DeflectType
+from deflect.mapping import register_deflect_method
+
 from .config import TransportConfig
 from .layer import AdapterBlock, UntangledAttention
 from .model import TransportModel

@@ -34,7 +34,8 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
-from ..tuners_utils import BaseTuner, adapter_factory_kwargs
+from deflect.tuners.tuners_utils import BaseTuner, adapter_factory_kwargs
+
 from .layer import AdapterBlock
 
 if TYPE_CHECKING:
@@ -71,7 +72,7 @@ class TransportModel(BaseTuner):
                     "UntangledAttention as if it were a plain attention module). "
                     "Target disjoint blocks, or delete the existing adapter first."
                 )
-                raise RuntimeError(msg)
+                raise RuntimeError(msg)  # noqa: TRY004 - a state conflict, not a wrong argument type
 
         # Build everything first and swap last, so that a failure leaves no adapted block behind
         # (blocks before aux, the order in which their initial weights draw from the RNG).

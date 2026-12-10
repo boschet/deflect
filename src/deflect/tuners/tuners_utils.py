@@ -22,12 +22,12 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import nn
 
-from ..constants import AUX, LAYERS
+from deflect.constants import AUX, LAYERS
 
 if TYPE_CHECKING:
     from collections.abc import ItemsView, Iterator, ValuesView
 
-    from ..config import DeflectConfig
+    from deflect.config import DeflectConfig
 
 
 # Adapter weights are not created in these dtypes but upcast to float32, as PEFT

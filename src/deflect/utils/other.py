@@ -9,7 +9,7 @@ import torch
 if TYPE_CHECKING:
     from torch import nn
 
-    from ..config import DeflectConfig
+    from deflect.config import DeflectConfig
 
 
 def prepare_model_for_deflect_training(

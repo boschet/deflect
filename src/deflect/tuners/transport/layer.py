@@ -30,7 +30,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from ..tuners_utils import BaseTunerLayer, adapter_factory_kwargs
+from deflect.tuners.tuners_utils import BaseTunerLayer, adapter_factory_kwargs
 
 
 class UntangledAttention(nn.Module):

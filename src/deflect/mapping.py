@@ -112,7 +112,7 @@ def get_deflect_model(
     :class:`DeflectModel` subclass when ``deflect_config.task_type`` is set.
     Records ``base_model_name_or_path`` from the base model when not preset.
     """
-    from .deflect_model import DeflectModel
+    from .deflect_model import DeflectModel  # noqa: PLC0415 - deflect_model imports mapping (cycle)
 
     if deflect_config.base_model_name_or_path is None:
         name = getattr(model, "name_or_path", None) or type(model).__name__

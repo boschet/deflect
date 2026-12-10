@@ -110,7 +110,12 @@ ignore = [
   "S101",     # assert allowed in tests
   "ARG",      # unused fixture arguments
   "PLR2004",  # magic values in tests
+  "PLC0415",  # lazy/local imports are idiomatic in tests
 ]
+
+[tool.ruff.lint.pep8-naming]
+# ``import torch.nn.functional as F`` is the torch convention (N812)
+extend-ignore-names = ["F"]
 
 [tool.pytest.ini_options]
 minversion = "7.0"
